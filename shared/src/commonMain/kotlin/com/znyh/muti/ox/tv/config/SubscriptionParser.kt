@@ -31,6 +31,7 @@ data class Site(
     val categories: List<String> = emptyList(),
     val playUrl: String = "",
     val clickScript: String = "",
+    val hidden: Boolean = false,
 ) {
     val isNode: Boolean get() = protocol == SiteProtocol.CATVOD && api.startsWith("node:")
     val isPython: Boolean get() = protocol == SiteProtocol.CATVOD && !isNode && !api.startsWith("csp_") && api.isPythonSource()
@@ -51,6 +52,7 @@ data class Subscription(
 )
 
 data class HostProxies(val hosts: List<String>, val urls: List<String>)
+data class SubscriptionLink(val name: String, val address: String)
 data class ParseService(
     val name: String,
     val type: Int,
@@ -60,6 +62,23 @@ data class ParseService(
 )
 
 object SubscriptionParser {
+    fun depot(text: String, baseUrl: String? = null): List<SubscriptionLink>? {
+        val root = jsonObject(text)
+        root.text("msg").takeIf(String::isNotBlank)?.let { throw IllegalArgumentException(it) }
+        if ("urls" !in root) return null
+        val links = root.array("urls").mapNotNull { item ->
+            val value = item as? JsonObject ?: return@mapNotNull null
+            val address = value.text("url").trim().takeIf(String::isNotEmpty) ?: return@mapNotNull null
+            val resolved = runCatching { resolveUrl(address, baseUrl) }.getOrNull() ?: return@mapNotNull null
+            val local = resolved.startsWith("file:", ignoreCase = true) &&
+                (baseUrl == null || baseUrl.startsWith("file:", ignoreCase = true))
+            if (!isHttpUrl(resolved) && !local) return@mapNotNull null
+            SubscriptionLink(value.text("name").trim().ifBlank { address }, resolved)
+        }.distinctBy(SubscriptionLink::address)
+        require(links.isNotEmpty()) { "订阅仓库没有可用地址" }
+        return links
+    }
+
     fun parse(text: String, baseUrl: String? = null): Subscription {
         val root = jsonObject(text)
         val globalArchive = root.text("spider")
@@ -97,6 +116,7 @@ object SubscriptionParser {
                 extension, value["header"].headerMap(), value.flag("searchable"),
                 value.flag("quickSearch"), value.text("lang"),
                 protocol, value.strings("categories"), value.text("playUrl").trim(), value.text("click"),
+                hidden = value.text("hide") in setOf("1", "true"),
             )
         }.distinctBy(Site::key)
         require(sites.isNotEmpty()) { "订阅没有可识别的站点" }

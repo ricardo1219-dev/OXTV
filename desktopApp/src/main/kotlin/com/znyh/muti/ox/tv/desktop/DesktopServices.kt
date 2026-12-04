@@ -1,6 +1,7 @@
 package com.znyh.muti.ox.tv.desktop
 
 import androidx.compose.ui.graphics.ImageBitmap
+import com.google.gson.Gson
 import com.znyh.muti.ox.tv.config.NodeConfig
 import com.znyh.muti.ox.tv.config.Site
 import com.znyh.muti.ox.tv.config.Subscription
@@ -11,8 +12,11 @@ import com.znyh.muti.ox.tv.desktop.quickjs.DesktopQuickJsRuntime
 import com.znyh.muti.ox.tv.playback.AdvancedPlaybackSettings
 import com.znyh.muti.ox.tv.search.ImportInput
 import com.znyh.muti.ox.tv.search.Playback
+import com.znyh.muti.ox.tv.search.SavedSubscription
 import com.znyh.muti.ox.tv.search.SearchSession
 import com.znyh.muti.ox.tv.search.SearchSettings
+import com.znyh.muti.ox.tv.search.SubscriptionLibrary
+import com.znyh.muti.ox.tv.search.SubscriptionLoadFailure
 import com.znyh.muti.ox.tv.site.CmsXml
 import com.znyh.muti.ox.tv.site.HttpSiteClient
 import com.znyh.muti.ox.tv.site.SiteHttpResponse
@@ -25,8 +29,11 @@ import com.znyh.muti.ox.tv.subtitle.matchingSubtitleNames
 import com.znyh.muti.ox.tv.web.PlaybackResolver
 import com.znyh.muti.ox.tv.web.WebDocument
 import com.znyh.muti.ox.tv.web.isMediaResponse
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.FormBody
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -34,6 +41,10 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
 import java.io.File
 import java.net.URI
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.security.MessageDigest
 import java.util.HexFormat
 import java.util.concurrent.Executors
@@ -127,6 +138,9 @@ internal class DesktopServices(
     private val retire = Executors.newSingleThreadExecutor { Thread(it, "oxtv-cleanup").apply { isDaemon = true } }
     @Volatile private var current = Session(root.resolve("direct"), null, "direct")
     private val posters = DesktopPosters(root.resolve("image-cache"))
+    private val subscriptionFile = root.resolve("subscriptions.json")
+    private val subscriptionLock = Mutex()
+    private val subscriptionJson = Gson()
     val playbackHistory = DesktopPlaybackHistory(root)
     val imageCacheState = posters.cacheState
 
@@ -139,25 +153,91 @@ internal class DesktopServices(
         return posters.load(url, session.network, session.subscription?.baseUrl, session.posterScope)
     }
 
-    suspend fun import(source: ImportInput): SearchSession = runInterruptible(Dispatchers.IO) {
-        val inputAddress = when (source) {
-            is ImportInput.Url -> source.url
-            is ImportInput.File -> source.uri
-            is ImportInput.Text -> null
-        }
-        val node = inputAddress?.takeIf(NodeConfig::isSource)?.let {
-            DesktopNodeRuntime.prepare(root.resolve(hash(it)).resolve("nodejs"), it, current.network)
-        }
+    suspend fun import(source: ImportInput): SearchSession = subscriptionLock.withLock {
+        runInterruptible(Dispatchers.IO) { loadSubscription(source) }
+    }
+
+    private fun loadSubscription(source: ImportInput): SearchSession {
+        val saved = savedSubscriptions()
+        val entries = saved.entries.associateByTo(linkedMapOf(), SavedSubscription::id)
+        val visited = mutableSetOf<String>()
+        val expanded = mutableSetOf<String>()
         try {
-            if (node != null) activate(source, node.loadConfig(), inputAddress, node)
-            else {
-                val (text, base) = readSubscription(source)
-                activate(source, text, base, null)
+            var pending = source
+            while (true) {
+                val entry = pending.savedEntry()
+                pending = entry.input
+                val inputAddress = entry.value.takeIf { entry.kind != SavedSubscription.Kind.Text }
+                require(visited.size < 16 && visited.add(entry.id)) { "订阅仓库存在循环或嵌套过深" }
+                val node = inputAddress?.takeIf(NodeConfig::isSource)?.let {
+                    DesktopNodeRuntime.prepare(root.resolve(hash(it)).resolve("nodejs"), it, current.network)
+                }
+                var adopted = false
+                try {
+                    val (text, base) = if (node == null) readSubscription(pending) else node.loadConfig() to inputAddress
+                    require(text.encodeToByteArray().size <= ConfigLimit) { "订阅配置超过 4 MiB" }
+                    val links = SubscriptionParser.depot(text, base)
+                    if (links != null) {
+                        expanded += entry.id
+                        entries.remove(entry.id)
+                        val children = links.map { link ->
+                            val child = if (link.address.startsWith("file:", ignoreCase = true)) ImportInput.File(link.address)
+                                else ImportInput.Url(link.address)
+                            child.savedEntry(link.name).also { item ->
+                                val previous = entries[item.id]
+                                entries[item.id] = previous?.copy(name = item.name) ?: item
+                            }
+                        }
+                        pending = children.first().input
+                        continue
+                    }
+                    val subscription = SubscriptionParser.parse(text, base)
+                    val display = if (pending is ImportInput.Text) entry.copy(name = subscription.sites.first().name) else entry
+                    entries.putIfAbsent(entry.id, display)
+                    val nextLibrary = SubscriptionLibrary(entries.values.toList(), entry.id)
+                    val session = activate(pending, text, base, subscription, nextLibrary, node)
+                    adopted = true
+                    return session
+                } finally {
+                    if (!adopted) node?.close()
+                }
             }
-        } catch (error: Throwable) {
-            node?.close()
-            throw error
+        } catch (failure: Exception) {
+            if (failure is CancellationException || failure is InterruptedException ||
+                Thread.currentThread().isInterrupted || expanded.isEmpty()
+            ) throw failure
+            // Keep the other depot choices available when its first subscription cannot load.
+            val choices = (saved.entries + entries.values.filterNot { it.id in expanded })
+                .associateBy(SavedSubscription::id).values.toList()
+            val recovered = saved.copy(entries = choices)
+            if (recovered == saved) throw failure
+            writeSubscriptions(recovered)
+            throw SubscriptionLoadFailure(recovered, failure)
         }
+    }
+
+    private fun ImportInput.savedEntry(name: String? = null): SavedSubscription {
+        val kind: SavedSubscription.Kind
+        val value: String
+        val fallback: String
+        when (this) {
+            is ImportInput.Url -> {
+                kind = SavedSubscription.Kind.Url
+                value = url
+                fallback = url.toHttpUrlOrNull()?.let { it.host + it.encodedPath } ?: url
+            }
+            is ImportInput.File -> {
+                kind = SavedSubscription.Kind.File
+                value = File(URI(uri)).toPath().normalize().toFile().toURI().toASCIIString()
+                fallback = File(URI(value)).name
+            }
+            is ImportInput.Text -> {
+                kind = SavedSubscription.Kind.Text
+                value = text
+                fallback = "粘贴的 JSON"
+            }
+        }
+        return SavedSubscription(hash("${kind.name}\u0000$value"), name ?: fallback, kind, value)
     }
 
     private fun readSubscription(source: ImportInput): Pair<String, String?> =
@@ -172,29 +252,28 @@ internal class DesktopServices(
             }
         }
 
-    private fun activate(source: ImportInput, text: String, base: String?, node: DesktopNodeRuntime?): SearchSession {
-        require(text.encodeToByteArray().size <= ConfigLimit) { "订阅配置超过 4 MiB" }
-        val subscription = SubscriptionParser.parse(text, base)
+    private fun activate(
+        source: ImportInput, text: String, base: String?, subscription: Subscription,
+        library: SubscriptionLibrary, node: DesktopNodeRuntime?,
+    ): SearchSession {
         if (Thread.currentThread().isInterrupted) throw InterruptedException("订阅加载已取消")
         node?.acceptConfig()
         val runtimeKey = hash(base ?: text)
         val next = Session(root.resolve(runtimeKey), subscription, hash("${base.orEmpty()}\u0000$text"), node)
+        val configUrls = try {
+            val urls = subscription.sites.filter { it.isWexConfig() }
+                .associate { it.key to next.relay.spiderConfigUrl(it.key) }
+            writeSubscriptions(library)
+            urls
+        } catch (error: Throwable) {
+            next.close()
+            throw error
+        }
         val old = current
         current = next
         retire.execute(old::close)
-        runCatching {
-            val url = (source as? ImportInput.Url)?.url
-            if (url != null && url.length <= Preferences.MAX_VALUE_LENGTH) {
-                preferences.put(SubscriptionUrlKey, url)
-            } else {
-                preferences.remove(SubscriptionUrlKey)
-            }
-            preferences.flush()
-        }
-        val configUrls = subscription.sites.filter { it.isWexConfig() }
-            .associate { it.key to next.relay.spiderConfigUrl(it.key) }
         val historyScope = (source as? ImportInput.Url)?.url?.let(::hash) ?: runtimeKey
-        return SearchSession(subscription, next.client, configUrls, historyScope)
+        return SearchSession(subscription, next.client, configUrls, historyScope, library)
     }
 
     suspend fun prepareMedia(playback: Playback): DesktopMedia {
@@ -262,7 +341,34 @@ internal class DesktopServices(
         return DesktopMedia(session.relay.open(request, getFromSite), subtitles)
     }
 
-    fun savedSubscriptionUrl(): String? = preferences.get(SubscriptionUrlKey, null)
+    fun savedSubscriptions(): SubscriptionLibrary {
+        if (subscriptionFile.isFile) {
+            return subscriptionFile.bufferedReader().use { subscriptionJson.fromJson(it, SubscriptionLibrary::class.java) }
+        }
+        val legacy = preferences.get(SubscriptionUrlKey, null)?.let { ImportInput.Url(it).savedEntry() }
+            ?: return SubscriptionLibrary()
+        return SubscriptionLibrary(listOf(legacy), legacy.id)
+    }
+
+    suspend fun saveSubscriptions(library: SubscriptionLibrary) = subscriptionLock.withLock {
+        runInterruptible(Dispatchers.IO) { writeSubscriptions(library) }
+    }
+
+    private fun writeSubscriptions(library: SubscriptionLibrary) {
+        val directory = Files.createDirectories(subscriptionFile.parentFile.toPath())
+        val temporary = Files.createTempFile(directory, "subscriptions-", ".json")
+        try {
+            Files.newBufferedWriter(temporary).use { subscriptionJson.toJson(library, it) }
+            val target = subscriptionFile.toPath()
+            try {
+                Files.move(temporary, target, ATOMIC_MOVE, REPLACE_EXISTING)
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(temporary, target, REPLACE_EXISTING)
+            }
+        } finally {
+            Files.deleteIfExists(temporary)
+        }
+    }
 
     fun history(): List<String> = preferences.get("searchHistory", "").lineSequence().filter(String::isNotBlank).toList()
 

@@ -25,6 +25,7 @@ data class SearchSession(
     val client: SpiderSourceClient,
     val spiderConfigUrls: Map<String, String> = emptyMap(),
     val historyScope: String? = null,
+    val library: SubscriptionLibrary? = null,
 )
 data class Selection(val site: Site, val title: Title)
 data class SpiderConfigPage(val site: Site, val url: String)
@@ -68,7 +69,16 @@ data class BrowserState(
     val spiderConfig: SpiderConfigPage? = null,
     val searchSettings: SearchSettings = SearchSettings(),
     val savingSearchSettings: Boolean = false,
-)
+    val subscriptionLibrary: SubscriptionLibrary = SubscriptionLibrary(),
+    val subscriptionSites: List<Site> = emptyList(),
+    val savingSubscriptions: Boolean = false,
+) {
+    val preferredHomeSite: Site? get() {
+        val key = subscriptionLibrary.active?.sites?.homeKey
+        return sites.firstOrNull { it.key == key && it.key !in spiderConfigSiteKeys }
+            ?: sites.firstOrNull { it.key !in spiderConfigSiteKeys }
+    }
+}
 
 sealed interface ImportInput {
     data class Text(val text: String) : ImportInput
@@ -87,10 +97,12 @@ class SearchViewModel(
     private val savePrivatePlayback: (Boolean) -> Unit = {},
     initialSearchSettings: SearchSettings = SearchSettings(),
     private val saveSearchSettings: suspend (SearchSettings) -> Unit = {},
+    initialSubscriptions: SubscriptionLibrary = SubscriptionLibrary(),
+    private val saveSubscriptions: suspend (SubscriptionLibrary) -> Unit = {},
 ) {
     private data class Query(val title: String, val sites: List<Site>, val quick: Boolean)
     private val mutableState = MutableStateFlow(BrowserState(history = initialHistory, privatePlayback = initialPrivatePlayback,
-        searchSettings = initialSearchSettings))
+        searchSettings = initialSearchSettings, subscriptionLibrary = initialSubscriptions))
     val state = mutableState.asStateFlow()
     private var session: SearchSession? = null
     private var input: ImportInput? = null
@@ -104,7 +116,7 @@ class SearchViewModel(
     private var ignoredPlayback: Playback? = null
 
     fun importSubscription(source: ImportInput) {
-        if (importJob?.isActive == true) return
+        if (importJob?.isActive == true || state.value.savingSubscriptions) return
         mutableState.update { it.copy(importBusy = true, message = null) }
         importJob = scope.launch {
             try {
@@ -115,26 +127,113 @@ class SearchViewModel(
                 playbackJob?.cancel()
                 current = null
                 session = updated
-                input = source
-                mutableState.update { BrowserState(sites = updated.subscription.sites,
-                    imported = true, history = it.history, spiderConfigSiteKeys = updated.spiderConfigUrls.keys,
+                input = updated.library?.active?.input ?: source
+                mutableState.update { BrowserState(
+                    imported = true, history = it.history, subscriptionSites = updated.subscription.sites,
                     privatePlayback = it.privatePlayback,
                     searchSettings = it.searchSettings, savingSearchSettings = it.savingSearchSettings,
-                    playbackHistory = playbackHistory.filter { entry -> entry.key.subscription == updated.historyScope }) }
+                    playbackHistory = playbackHistory.filter { entry -> entry.key.subscription == updated.historyScope })
+                    .withSubscriptionSites(updated, updated.library ?: it.subscriptionLibrary) }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                mutableState.update { it.copy(importBusy = false, message = failure.message ?: "订阅导入失败") }
+                mutableState.update { it.copy(importBusy = false, message = failure.message ?: "订阅导入失败",
+                    subscriptionLibrary = (failure as? SubscriptionLoadFailure)?.library ?: it.subscriptionLibrary) }
             }
         }
     }
 
     fun refresh() {
-        input?.let(::importSubscription)
+        (input ?: state.value.subscriptionLibrary.active?.input)?.let(::importSubscription)
+    }
+
+    fun selectSubscription(subscription: SavedSubscription) {
+        if (!state.value.imported || subscription.id != state.value.subscriptionLibrary.activeId) {
+            importSubscription(subscription.input)
+        }
+    }
+
+    fun removeSubscription(subscription: SavedSubscription) {
+        val library = state.value.subscriptionLibrary
+        if (subscription.id == library.activeId) return
+        updateSubscriptions(library.copy(entries = library.entries.filterNot { it.id == subscription.id }))
+    }
+
+    fun setDefaultSite(key: String) {
+        if (state.value.sites.none { it.key == key } || key in state.value.spiderConfigSiteKeys) return
+        editSitePreferences { it.copy(homeKey = key) }
+    }
+
+    fun setSiteVisible(key: String, visible: Boolean) {
+        if (state.value.subscriptionSites.none { it.key == key }) return
+        editSitePreferences { it.copy(visibility = it.visibility + (key to visible)) }
+    }
+
+    fun setSiteSearchEnabled(key: String, enabled: Boolean) {
+        val active = session ?: return
+        if (active.subscription.sites.none { it.key == key && it.searchable } || key in active.spiderConfigUrls) return
+        editSitePreferences {
+            it.copy(searchDisabled = if (enabled) it.searchDisabled - key else it.searchDisabled + key)
+        }
+    }
+
+    private fun editSitePreferences(edit: (SitePreferences) -> SitePreferences) {
+        val library = state.value.subscriptionLibrary
+        val active = library.active ?: return
+        val updated = active.copy(sites = edit(active.sites))
+        updateSubscriptions(library.copy(entries = library.entries.map { if (it.id == active.id) updated else it }))
+    }
+
+    private fun updateSubscriptions(library: SubscriptionLibrary) {
+        val before = state.value
+        if (before.importBusy || before.savingSubscriptions || before.subscriptionLibrary == library) return
+        mutableState.update { it.copy(savingSubscriptions = true, message = null) }
+        scope.launch {
+            try {
+                saveSubscriptions(library)
+                val active = session
+                val refreshSites = active != null && before.subscriptionLibrary.active?.sites != library.active?.sites
+                if (refreshSites) {
+                    current = null
+                    cancelSearch()
+                }
+                mutableState.update { previous ->
+                    val updated = previous.copy(savingSubscriptions = false, subscriptionLibrary = library)
+                    if (!refreshSites) return@update updated
+                    val next = updated.withSubscriptionSites(active, library)
+                    val retainHome = next.sites.any { it.key == previous.homeSite?.key } &&
+                        previous.subscriptionLibrary.active?.sites?.homeKey == library.active?.sites?.homeKey
+                    if (!retainHome) homeJob?.cancel()
+                    val searchableKeys = next.sites.filter { it.searchable }.mapTo(mutableSetOf(), Site::key)
+                    next.copy(
+                        homeSite = previous.homeSite.takeIf { retainHome },
+                        home = previous.home.takeIf { retainHome },
+                        homeBusy = previous.homeBusy && retainHome,
+                        homeError = previous.homeError.takeIf { retainHome },
+                        spiderConfig = previous.spiderConfig?.takeIf { it.site.key in next.spiderConfigSiteKeys },
+                        results = previous.results.filter { it.site.key in searchableKeys },
+                        canLoadMore = false,
+                    )
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                mutableState.update { it.copy(savingSubscriptions = false, message = failure.message ?: "无法保存订阅设置") }
+            }
+        }
+    }
+
+    private fun BrowserState.withSubscriptionSites(active: SearchSession, library: SubscriptionLibrary): BrowserState {
+        val preferences = library.active?.sites ?: SitePreferences()
+        val visible = active.subscription.sites.filter { preferences.visibility[it.key] ?: !it.hidden }
+            .map { if (it.key in preferences.searchDisabled) it.copy(searchable = false) else it }
+        val configKeys = visible.mapNotNull { it.key.takeIf(active.spiderConfigUrls::containsKey) }.toSet()
+        return copy(sites = visible, spiderConfigSiteKeys = configKeys, subscriptionLibrary = library)
     }
 
     fun loadHome(site: Site) {
         val currentSession = session ?: return
+        if (state.value.sites.none { it.key == site.key }) return
         currentSession.spiderConfigUrls[site.key]?.let { url ->
             mutableState.update { it.copy(spiderConfig = SpiderConfigPage(site, url)) }
             return
@@ -162,7 +261,7 @@ class SearchViewModel(
 
     fun openSpiderConfig() {
         val active = session ?: return
-        val site = active.subscription.sites.firstOrNull { it.key in active.spiderConfigUrls } ?: return
+        val site = state.value.sites.firstOrNull { it.key in active.spiderConfigUrls } ?: return
         loadHome(site)
     }
 
@@ -196,7 +295,7 @@ class SearchViewModel(
         val keyword = if (named == null) text else text.substringBeforeLast('@').trim()
         if (keyword.isBlank()) return
         val target = named?.key ?: siteKey
-        val sites = subscription.sites.filter { it.key !in state.value.spiderConfigSiteKeys &&
+        val sites = state.value.sites.filter { it.key !in state.value.spiderConfigSiteKeys &&
             (target == null || it.key == target) && it.searchable &&
             (!quick || it.quickSearch) }
         if (sites.isEmpty()) {

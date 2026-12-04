@@ -3,11 +3,13 @@ package com.znyh.muti.ox.tv
 import com.znyh.muti.ox.tv.config.Site
 import com.znyh.muti.ox.tv.config.SubscriptionParser
 import com.znyh.muti.ox.tv.search.ImportInput
+import com.znyh.muti.ox.tv.search.SavedSubscription
 import com.znyh.muti.ox.tv.search.SearchService
 import com.znyh.muti.ox.tv.search.SearchSession
 import com.znyh.muti.ox.tv.search.SearchSettings
 import com.znyh.muti.ox.tv.search.SearchViewModel
 import com.znyh.muti.ox.tv.search.SpiderConfigPage
+import com.znyh.muti.ox.tv.search.SubscriptionLibrary
 import com.znyh.muti.ox.tv.site.Episode
 import com.znyh.muti.ox.tv.site.PlayLine
 import com.znyh.muti.ox.tv.site.Title
@@ -29,6 +31,50 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class SearchServiceTest {
+    @Test
+    fun appliesSiteVisibilitySearchAndHomePreferencesForTheActiveSubscription(): Unit = runBlocking {
+        val subscription = SubscriptionParser.parse(
+            """{"sites":[{"key":"one","type":3,"api":"csp_Test"},
+                {"key":"two","type":3,"api":"csp_Test"},
+                {"key":"hidden","type":3,"api":"csp_Test","hide":1},
+                {"key":"disabled","type":3,"api":"csp_Test","searchable":0}]}""",
+        )
+        val runtime = object : SpiderRuntime {
+            override suspend fun call(site: Site, operation: SpiderCall) = """{"list":[]}"""
+        }
+        val first = SavedSubscription("one", "First", SavedSubscription.Kind.Text, "first")
+        val second = SavedSubscription("two", "Second", SavedSubscription.Kind.Text, "second")
+        var saved = SubscriptionLibrary(listOf(first, second), first.id)
+        val model = SearchViewModel(this, { source ->
+            val selected = saved.entries.single { it.input == source }
+            saved = saved.copy(activeId = selected.id)
+            SearchSession(subscription, SpiderSourceClient(runtime), library = saved)
+        }, initialSubscriptions = saved, saveSubscriptions = { saved = it })
+        withTimeout(3_000) {
+            model.importSubscription(first.input)
+            model.state.first { it.imported }
+            assertEquals(listOf("one", "two", "disabled"), model.state.value.sites.map { it.key })
+
+            model.setDefaultSite("two")
+            model.state.first { !it.savingSubscriptions && it.preferredHomeSite?.key == "two" }
+            model.setSiteSearchEnabled("one", false)
+            model.state.first { !it.savingSubscriptions && it.sites.first().searchable.not() }
+            model.setSiteVisible("hidden", true)
+            model.state.first { !it.savingSubscriptions && it.sites.any { site -> site.key == "hidden" } }
+
+            model.search("film@one", null, false)
+            assertEquals("没有符合条件的可搜索站点", model.state.value.message)
+            model.selectSubscription(second)
+            model.state.first { it.subscriptionLibrary.activeId == second.id }
+            assertEquals("one", model.state.value.preferredHomeSite?.key)
+            assertTrue(model.state.value.sites.first().searchable)
+            model.selectSubscription(first)
+            model.state.first { it.subscriptionLibrary.activeId == first.id }
+            assertEquals("two", model.state.value.preferredHomeSite?.key)
+            assertFalse(model.state.value.sites.first().searchable)
+        }
+    }
+
     @Test
     fun timesOutOnlyTheSlowSiteAndRespectsSearchConcurrency(): Unit = runBlocking {
         val subscription = SubscriptionParser.parse(

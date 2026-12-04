@@ -8,6 +8,7 @@ import com.znyh.muti.ox.tv.playback.PlaybackTracks
 import com.znyh.muti.ox.tv.search.ImportInput
 import com.znyh.muti.ox.tv.search.Playback
 import com.znyh.muti.ox.tv.search.SearchSettings
+import com.znyh.muti.ox.tv.search.SubscriptionLoadFailure
 import com.znyh.muti.ox.tv.site.CmsXml
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.runBlocking
@@ -32,6 +33,122 @@ import kotlin.test.assertFalse
 import kotlin.test.assertSame
 
 class DesktopServicesTest {
+    @Test
+    fun restoresPastedAndLocalSubscriptionsAndReloadsTheOriginalFile() = runBlocking {
+        val root = Files.createTempDirectory("oxtv-subscriptions").toFile()
+        val settings = Preferences.userRoot().node("/oxtv-test/${UUID.randomUUID()}")
+        val pasted = ImportInput.Text("""{"sites":[{"key":"paste","api":"https://example.test/api"}]}""")
+        val file = root.resolve("repo/site config.json").apply {
+            parentFile.mkdirs()
+            writeText("""{"sites":[{"key":"local","type":3,"api":"./scripts/lookup.js?key=a%2Bb"}]}""")
+        }
+        val local = ImportInput.File(file.toURI().toASCIIString())
+        try {
+            DesktopServices(root, settings).use { it.import(pasted) }
+            DesktopServices(root, settings).use { services ->
+                assertEquals(pasted, services.savedSubscriptions().active?.input)
+                services.import(local)
+            }
+            file.writeText("""{"sites":[{"key":"changed","type":3,"api":"../modules/lookup.js?key=a%2Bb"}]}""")
+            DesktopServices(root, settings).use { services ->
+                val saved = services.savedSubscriptions()
+                assertEquals(local, saved.active?.input)
+                assertEquals(setOf(pasted, local), saved.entries.map { it.input }.toSet())
+                val site = services.import(checkNotNull(saved.active).input).subscription.sites.single()
+                assertEquals("changed", site.key)
+                assertEquals(root.resolve("modules/lookup.js").toURI().toASCIIString().replace("file:/", "file:///") +
+                    "?key=a%2Bb", site.api)
+                file.delete()
+                assertFailsWith<java.io.FileNotFoundException> { services.import(local) }
+                assertEquals(local, services.savedSubscriptions().active?.input)
+            }
+        } finally {
+            settings.removeNode()
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun opensFirstDepotEntryAndRemembersTheSelectedSubscription() = runBlocking {
+        val root = Files.createTempDirectory("oxtv-depot").toFile()
+        val settings = Preferences.userRoot().node("/oxtv-test/${UUID.randomUUID()}")
+        fun file(name: String, contents: String) = root.resolve(name).apply { writeText(contents) }
+        file("a.json", """{"sites":[{"key":"same","name":"A","api":"https://a.example.test/api"}]}""")
+        file("b.json", """{"sites":[{"key":"same","name":"B","api":"https://b.example.test/api"}]}""")
+        val depot = file("depot.json", """{"urls":[{"name":"订阅 A","url":"./a.json"},
+            {"name":"订阅 B","url":"./b.json"},{"url":"./a.json"},{"url":""}]}""")
+        try {
+            DesktopServices(root, settings).use { services ->
+                val session = services.import(ImportInput.File(depot.toURI().toASCIIString()))
+                assertEquals("A", session.subscription.sites.single().name)
+                val saved = services.savedSubscriptions()
+                assertEquals(listOf("订阅 A", "订阅 B"), saved.entries.map { it.name })
+                assertEquals(saved.entries.first(), saved.active)
+                assertEquals("B", services.import(saved.entries.last().input).subscription.sites.single().name)
+                val loop = file("loop.json", """{"urls":[{"url":"./loop.json"}]}""")
+                assertFailsWith<IllegalArgumentException> {
+                    services.import(ImportInput.File(loop.toURI().toASCIIString()))
+                }
+            }
+            DesktopServices(root, settings).use { services ->
+                assertEquals("订阅 B", services.savedSubscriptions().active?.name)
+            }
+        } finally {
+            settings.removeNode()
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun keepsOtherDepotChoicesWhenTheFirstAddressFailsAndResolvesRedirectedPaths() = runBlocking {
+        val root = Files.createTempDirectory("oxtv-remote-depot").toFile()
+        val settings = Preferences.userRoot().node("/oxtv-test/${UUID.randomUUID()}")
+        val upstream = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val base = "http://127.0.0.1:${upstream.address.port}"
+        val legacySource = ImportInput.Url("$base/repo/config.json")
+        settings.put("subscriptionUrl", legacySource.url)
+        upstream.createContext("/redirect") { exchange ->
+            exchange.use {
+                it.responseHeaders.set("Location", "/repo/index.json?catalog=live")
+                it.sendResponseHeaders(302, -1)
+            }
+        }
+        upstream.createContext("/repo/index.json") { exchange ->
+            exchange.use {
+                val json = """{"urls":[{"url":"./missing.json"},{"name":"可用订阅","url":"./config.json?token=a%2Bb"},
+                    {"name":"本地路径","url":"file:///tmp/ox-test.json"}]}""".encodeToByteArray()
+                it.sendResponseHeaders(200, json.size.toLong())
+                it.responseBody.write(json)
+            }
+        }
+        upstream.createContext("/repo/config.json") { exchange ->
+            exchange.use {
+                val json = """{"sites":[{"key":"test","api":"../api"}]}""".encodeToByteArray()
+                it.sendResponseHeaders(200, json.size.toLong())
+                it.responseBody.write(json)
+            }
+        }
+        upstream.start()
+        try {
+            DesktopServices(root, settings).use { services ->
+                assertEquals(legacySource, services.savedSubscriptions().active?.input)
+                services.import(legacySource)
+                val failure = assertFailsWith<SubscriptionLoadFailure> {
+                    services.import(ImportInput.Url("$base/redirect"))
+                }
+                assertEquals(legacySource, failure.library.active?.input)
+                assertEquals(3, failure.library.entries.size)
+                val discovered = failure.library.entries.single { it.name == "可用订阅" }
+                assertEquals(ImportInput.Url("$base/repo/config.json?token=a%2Bb"), discovered.input)
+                assertEquals("$base/api", services.import(discovered.input).subscription.sites.single().api)
+            }
+        } finally {
+            upstream.stop(0)
+            settings.removeNode()
+            root.deleteRecursively()
+        }
+    }
+
     @Test
     fun loadsQuickJsModulesAndStreamsThroughTheSpiderProxy(): Unit = runBlocking {
         val root = Files.createTempDirectory("oxtv-quickjs-test").toFile()
@@ -389,8 +506,9 @@ class DesktopServicesTest {
             settings.sync()
             DesktopServices(root, settings).use {
                 assertEquals(searchSettings, it.searchSettings())
-                assertEquals(url, it.savedSubscriptionUrl())
-                val restored = it.import(ImportInput.Url(checkNotNull(it.savedSubscriptionUrl())))
+                val saved = checkNotNull(it.savedSubscriptions().active)
+                assertEquals(ImportInput.Url(url), saved.input)
+                val restored = it.import(saved.input)
                 assertEquals("test", restored.subscription.sites.single().key)
             }
         } finally {

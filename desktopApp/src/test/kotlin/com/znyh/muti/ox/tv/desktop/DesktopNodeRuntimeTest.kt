@@ -70,7 +70,7 @@ class DesktopNodeRuntimeTest {
                 val base = "http://127.0.0.1:${server.address.port}/bundle/index.js.md5?sig=a%2Bb"
                 val remote = services.import(ImportInput.Url(base))
                 val site = remote.subscription.sites.single()
-                assertEquals(base, services.savedSubscriptionUrl())
+                assertEquals(ImportInput.Url(base), services.savedSubscriptions().active?.input)
                 assertEquals("Node 推荐", remote.client.home(site).items.single().name)
                 assertEquals("movie", remote.client.category(site, "movie", 2, mapOf("year" to "2026")).items.single().id)
                 assertEquals("Node 仙逆 2", remote.client.search(site, "仙逆", true, 2).items.single().name)

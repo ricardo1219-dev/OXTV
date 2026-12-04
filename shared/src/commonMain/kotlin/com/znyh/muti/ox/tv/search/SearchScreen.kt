@@ -81,12 +81,12 @@ fun SearchScreen(
     var page by remember { mutableStateOf(Page.Home) }
     var keyword by remember { mutableStateOf("") }
     var subscriptionDraft by remember(initialSubscriptionUrl) { mutableStateOf(initialSubscriptionUrl) }
-    var searchSiteKey by remember { mutableStateOf<String?>(null) }
+    var searchSiteKey by remember(state.subscriptionLibrary.activeId) { mutableStateOf<String?>(null) }
     var mediaMenu by remember { mutableStateOf(false) }
     var showMediaUrl by remember { mutableStateOf(false) }
     val mediaPopupVisible = mediaMenu || showMediaUrl
     val pageState = rememberSaveableStateHolder()
-    val firstBrowseSite = state.sites.firstOrNull { it.key !in state.spiderConfigSiteKeys }
+    val firstBrowseSite = state.preferredHomeSite
     val searchable = remember(state.sites, state.spiderConfigSiteKeys) {
         state.sites.filter { it.searchable && it.key !in state.spiderConfigSiteKeys }
     }
@@ -302,6 +302,9 @@ private fun SubscriptionSettings(
     imageCacheSettings: @Composable () -> Unit,
 ) {
     val config = state.spiderConfig
+    val busy = state.importBusy || state.savingSubscriptions
+    var manageSubscriptions by remember { mutableStateOf(false) }
+    var manageSites by remember { mutableStateOf(false) }
     val scroll = rememberScrollState()
     val modifier = if (config == null) Modifier.verticalScroll(scroll) else Modifier
     Column(Modifier.fillMaxSize().then(modifier), verticalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -313,16 +316,32 @@ private fun SubscriptionSettings(
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button({
                         val text = source.trim()
-                        val input = if (text.startsWith('{') || text.startsWith('\uFEFF')) ImportInput.Text(text) else ImportInput.Url(text)
+                        val input = when {
+                            text.startsWith('{') || text.startsWith('\uFEFF') -> ImportInput.Text(text)
+                            text.startsWith("file:", ignoreCase = true) -> ImportInput.File(text)
+                            else -> ImportInput.Url(text)
+                        }
                         model.importSubscription(input)
-                    }, enabled = source.isNotBlank() && !state.importBusy) { Text("导入订阅") }
-                    FilledTonalButton(pick, enabled = !state.importBusy) { Text("选择订阅文件") }
-                    TextButton(model::refresh, enabled = state.imported && !state.importBusy) { Text("刷新") }
+                    }, enabled = source.isNotBlank() && !busy) { Text("导入订阅") }
+                    FilledTonalButton(pick, enabled = !busy) { Text("选择订阅文件") }
+                    TextButton(model::refresh, enabled = state.subscriptionLibrary.active != null && !busy) { Text("刷新") }
+                    if (state.subscriptionLibrary.entries.isNotEmpty()) {
+                        TextButton({ manageSubscriptions = true }, enabled = config == null) { Text("管理订阅") }
+                    }
+                    if (state.imported) {
+                        TextButton({ manageSites = true }, enabled = config == null && !busy) { Text("管理站点") }
+                    }
                     if (config != null) TextButton(model::closeSpiderConfig) { Text("收起蜘蛛配置") }
                     else if (state.spiderConfigSiteKeys.isNotEmpty()) TextButton(model::openSpiderConfig) { Text("蜘蛛配置") }
                 }
                 if (state.importBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
-                if (state.imported) Text("已导入 ${state.sites.size} 个站点", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                state.subscriptionLibrary.active?.let {
+                    Text(it.name, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                if (state.imported) {
+                    Text("显示 ${state.sites.size} / ${state.subscriptionSites.size} 个站点",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
             }
         }
         if (config != null) spiderConfigContent(config.url, mediaPopupVisible)
@@ -330,6 +349,15 @@ private fun SubscriptionSettings(
             SearchSettingsCard(state.searchSettings, state.savingSearchSettings, model::updateSearchSettings)
             imageCacheSettings()
         }
+    }
+    if (manageSubscriptions) {
+        SubscriptionListDialog(state.subscriptionLibrary, state.imported, busy, { manageSubscriptions = false },
+            select = { manageSubscriptions = false; model.selectSubscription(it) }, remove = model::removeSubscription)
+    }
+    if (manageSites) {
+        SubscriptionSitesDialog(state.subscriptionSites, state.sites, state.preferredHomeSite?.key,
+            state.spiderConfigSiteKeys, busy, { manageSites = false }, model::setDefaultSite,
+            model::setSiteVisible, model::setSiteSearchEnabled)
     }
 }
 

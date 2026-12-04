@@ -48,7 +48,7 @@ fun main(args: Array<String>) {
     }
 }
 
-private data class StartupState(val model: SearchViewModel, val subscriptionUrl: String?)
+private data class StartupState(val model: SearchViewModel, val subscription: ImportInput?)
 
 private fun desktopApplication(args: Array<String>, browser: DesktopBrowser, services: DesktopServices) = application(exitProcessOnExit = false) {
     val windowState = rememberWindowState(width = 1050.dp, height = 720.dp)
@@ -76,18 +76,21 @@ private fun desktopApplication(args: Array<String>, browser: DesktopBrowser, ser
         var startup by remember { mutableStateOf<StartupState?>(null) }
         LaunchedEffect(services) {
             val loaded = withContext(Dispatchers.IO) {
+                val saved = services.savedSubscriptions()
                 val model = SearchViewModel(scope, services::import, services.history(), services::saveHistory,
                     initialPlaybackHistory = services.playbackHistory.load(),
                     savePlaybackHistory = services.playbackHistory::save,
                     initialPrivatePlayback = services.privatePlayback(),
                     savePrivatePlayback = services::savePrivatePlayback,
                     initialSearchSettings = services.searchSettings(),
-                    saveSearchSettings = services::saveSearchSettings)
-                StartupState(model, services.savedSubscriptionUrl())
+                    saveSearchSettings = services::saveSearchSettings,
+                    initialSubscriptions = saved,
+                    saveSubscriptions = services::saveSubscriptions)
+                StartupState(model, saved.active?.input)
             }
             val path = args.singleOrNull()
             if (path == null) {
-                loaded.subscriptionUrl?.let { loaded.model.importSubscription(ImportInput.Url(it)) }
+                loaded.subscription?.let(loaded.model::importSubscription)
             } else {
                 val local = withContext(Dispatchers.IO) { File(path).takeIf { it.isFile }?.toURI()?.toString() }
                 loaded.model.openMedia(local ?: path, localFile = local != null)
@@ -106,7 +109,7 @@ private fun desktopApplication(args: Array<String>, browser: DesktopBrowser, ser
                 val playback = state.playback
                 val playerVisible = state.openingPlayback || playback != null
                 SearchScreen(state, model,
-                    initialSubscriptionUrl = loaded.subscriptionUrl.orEmpty(),
+                    initialSubscriptionUrl = (loaded.subscription as? ImportInput.Url)?.url.orEmpty(),
                     loadPoster = services::poster,
                     spiderConfigContent = { url, obscured ->
                         key(url) { SpiderConfigBrowser(url, browser, visible = !obscured && !playerVisible) }

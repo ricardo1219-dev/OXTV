@@ -107,6 +107,7 @@ OXTV/
 - **蜘蛛执行与交互。** Desktop 在应用 JVM 内加载 JAR，DEX 先转换。Android 用 ART 执行 DEX。共享层按 FongMi 的协议组织调用、解析结果和分发交互。A07 的网盘配置流程由蜘蛛包提供，客户端负责网页、弹窗与输入回调。
 - **扩展运行时。** `shared/runtime` 管理模块状态和生命周期。Python、QuickJS、Node.js 的解释器与原生库由各端接入。QuickJS 在共用的蜘蛛调用协议上执行 FongMi 的 ES 模块和 `catvod` SDK。Node.js 的站点蜘蛛与订阅配置走各自的共享入口，共用同一平台 Node.js 模块。
 - **网络、Web 和存储。** 请求策略、网页规则、文件读写和数据迁移放在 `commonMain`。平台提供 HTTP 引擎、浏览器、应用目录和系统凭据存储。共享层负责决定请求规则。Desktop 的订阅、CMS、扩展 HTTP、CatVod、解析服务和媒体中继使用同一套 OkHttp 请求适配。
+- **订阅管理。** 共享层解析 FongMi `urls` 仓库，定义订阅档案、站点偏好和管理界面。平台负责读取订阅、组装运行时和保存档案。
 - **站点协议。** `SpiderSourceClient` 按协议分流。CMS 和扩展 HTTP 的请求参数、JSON 响应、封面补齐和播放地址处理位于 `commonMain`。Desktop 使用 `jvmMain` 的 JAXP 解码 CMS XML，Android 接入时提供平台 XML 解码和 HTTP 请求。
 - **播放。** Desktop 首选 MediaMP + libmpv，Android 首选 Media3 ExoPlayer，每端使用一个播放引擎。共享层负责播放状态、控制条、续播、连播和切源。Desktop 选型需在打包应用中验证带 Cookie 的 HLS、蜘蛛 `/chunk`、MKV 和字幕。
 - **播放解析。** 共享层负责解析服务路由、静态提取和媒体响应判断。平台提供动态网页执行与请求监听，并把媒体地址和实际请求头交给已有播放链路。
@@ -130,6 +131,8 @@ Desktop 使用共享 Compose 的首页、搜索、详情、播放记录和设置
 `DesktopServices` 按站点键提供蜘蛛配置页地址。共享 `SearchViewModel` 管理配置站点的选择，`SearchScreen` 让 `DesktopBrowser` 在首页站点菜单或设置页订阅区域下方显示配置。`ConfigBrowserSurface` 保留 CEF 离屏帧的透明度，并转发鼠标和键盘事件。`DesktopPosters` 复用当前订阅的网络设置，分订阅缓存封面，磁盘数据存放在应用数据目录的 `image-cache` 下。设置页通过 `DesktopServices` 读取缓存大小并清理。
 
 Desktop 入口先创建 Compose 窗口，然后在后台读取启动设置和播放记录。恢复订阅复用共享层的导入状态，首屏通过 `SubscriptionLoading` 显示等待提示。MediaMP 首次打开播放器时在后台初始化，`DesktopBrowser` 按需启动 JCEF。
+
+`DesktopServices` 在应用数据目录维护 `subscriptions.json`，存储原始订阅输入、当前订阅和各订阅的站点偏好。旧 URL 设置按同一档案模型恢复。`SearchViewModel` 管理切换和站点筛选，Desktop 在新订阅加载成功后切换运行时。
 
 共享播放请求保留 FongMi 的 `format`。Desktop 的 `MediaRelay` 使用同一套 OkHttp 会话处理中继鉴权和 Range。`DashManifest` 将 MPD 的资源路径改写到带令牌的回环地址，分段模板仍由 libmpv 展开。
 
@@ -182,6 +185,8 @@ OXTV/
 │       │   │   │   ├── SearchService.kt
 │       │   │   │   ├── SearchViewModel.kt
 │       │   │   │   ├── SearchScreen.kt
+│       │   │   │   ├── SubscriptionLibrary.kt
+│       │   │   │   ├── SubscriptionManagement.kt
 │       │   │   │   └── CatalogViews.kt
 │       │   │   ├── ui/OxTheme.kt、OxIcon.kt
 │       │   │   └── web/PlaybackResolver.kt
