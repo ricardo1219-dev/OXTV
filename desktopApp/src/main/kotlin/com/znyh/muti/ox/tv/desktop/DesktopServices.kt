@@ -8,6 +8,7 @@ import com.znyh.muti.ox.tv.config.SubscriptionParser
 import com.znyh.muti.ox.tv.desktop.nodejs.DesktopNodeRuntime
 import com.znyh.muti.ox.tv.desktop.python.DesktopPythonRuntime
 import com.znyh.muti.ox.tv.desktop.quickjs.DesktopQuickJsRuntime
+import com.znyh.muti.ox.tv.playback.AdvancedPlaybackSettings
 import com.znyh.muti.ox.tv.search.ImportInput
 import com.znyh.muti.ox.tv.search.Playback
 import com.znyh.muti.ox.tv.search.SearchSession
@@ -296,6 +297,13 @@ internal class DesktopServices(
     }
 
     fun subtitleAppearance(): SubtitleAppearance = preferences.node("subtitleAppearance").readSubtitleAppearance()
+
+    fun advancedPlaybackSettings(): AdvancedPlaybackSettings =
+        preferences.node("advancedPlayback").readAdvancedPlaybackSettings()
+
+    fun saveAdvancedPlaybackSettings(settings: AdvancedPlaybackSettings) {
+        preferences.node("advancedPlayback").writeAdvancedPlaybackSettings(settings)
+    }
 
     fun saveSubtitleAppearance(appearance: SubtitleAppearance, previous: SubtitleAppearance) {
         preferences.node("subtitleAppearance").writeSubtitleAppearance(appearance, previous)

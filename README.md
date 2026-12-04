@@ -20,6 +20,7 @@ Use the run configurations provided by the run widget in your IDE's toolbar. You
 - Desktop app:
   - Hot reload: `./gradlew :desktopApp:hotRun --auto`
   - Standard run: `./gradlew :desktopApp:run`
+  - The first Apple Silicon build downloads FFmpeg source and uses Xcode Command Line Tools to compile the audio filters bundled with libmpv.
 - iOS app: open the [/iosApp](./iosApp) directory in Xcode and run it from there.
 
 ### Running tests

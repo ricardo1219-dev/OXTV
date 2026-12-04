@@ -48,6 +48,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.znyh.muti.ox.tv.playback.PlaybackLoading
+import com.znyh.muti.ox.tv.playback.AdvancedPlaybackPanel
 import com.znyh.muti.ox.tv.playback.PlaybackProgress
 import com.znyh.muti.ox.tv.playback.PlaybackTracks
 import com.znyh.muti.ox.tv.search.Playback
@@ -64,6 +65,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.sample
 import kotlinx.coroutines.launch
@@ -103,10 +105,14 @@ internal fun DesktopPlayer(
     recordPlayback: (PlaybackProgress) -> Unit,
     pickSubtitle: () -> String?,
 ) {
+    var advancedSettings by remember(services) { mutableStateOf(services.advancedPlaybackSettings()) }
     val created by produceState<Result<MpvMediampPlayer>?>(null, playerLibraries) {
         val result = try {
             playerLibraries.await().getOrThrow()
-            Result.success(MpvMediampPlayerFactory().create(Unit, coroutineContext) { it.option("sub-auto", "no") })
+            Result.success(MpvMediampPlayerFactory().create(Unit, coroutineContext) { native ->
+                native.option("sub-auto", "no")
+                advancedSettings.mpvOptions().forEach { (key, value) -> native.option(key, value) }
+            })
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
@@ -144,6 +150,9 @@ internal fun DesktopPlayer(
     var subtitleLoading by remember(playback, request) { mutableStateOf(true) }
     var subtitleError by remember(playback, request) { mutableStateOf<String?>(null) }
     var showSubtitleAdjustment by remember(playback, request) { mutableStateOf(false) }
+    var showAdvancedSettings by remember(playback, request) { mutableStateOf(false) }
+    var advancedSettingsError by remember(playback, request) { mutableStateOf<String?>(null) }
+    var audioDelayMs by remember(playback) { mutableStateOf(0) }
     var appearance by remember(services) { mutableStateOf(services.subtitleAppearance()) }
     var subtitleOffsets by remember(playback) { mutableStateOf(SubtitleOffsets()) }
     var subtitleTracks by remember(playback) { mutableStateOf(SubtitleTrackState()) }
@@ -249,6 +258,7 @@ internal fun DesktopPlayer(
                 handle?.setPropertyString("sid", "auto")
                 handle?.selectSecondarySubtitle(SecondarySubtitle.Off)
                 handle?.applySubtitleOffsets(subtitleOffsets)
+                handle?.setPropertyDouble("audio-delay", audioDelayMs / 1000.0)
                 player.setMediaData(media, playWhenReady = true, startPositionMillis = startPosition)
                 if (handle != null) {
                     selectedTracks = PlaybackTracks(
@@ -311,7 +321,7 @@ internal fun DesktopPlayer(
             if (message != null) Text(message, color = Color.White, modifier = Modifier.padding(20.dp))
             else if (openingEpisode || loading || state.isLoadingOrBuffering || seeking && state.mediaStatus == MediaStatus.Ready) {
                 PlaybackLoading(downloadRate.takeUnless { openingEpisode })
-            } else if (!showSubtitleAdjustment && videoHovered &&
+            } else if (!showSubtitleAdjustment && !showAdvancedSettings && videoHovered &&
                 (state.mediaStatus == MediaStatus.Ended || state.mediaStatus == MediaStatus.Ready)) {
                 FilledTonalIconButton(::togglePlayback, Modifier.size(60.dp).semantics { contentDescription = playbackLabel },
                     colors = IconButtonDefaults.filledTonalIconButtonColors(containerColor = Color.Black.copy(alpha = 0.55f), contentColor = Color.White)) {
@@ -343,6 +353,45 @@ internal fun DesktopPlayer(
                     changeLinked = { linkSubtitleOffsets = it },
                     resetOffsets = { updateSubtitleOffsets(SubtitleOffsets()) },
                     close = { showSubtitleAdjustment = false },
+                    modifier = Modifier.align(Alignment.CenterEnd).padding(12.dp)
+                        .widthIn(max = 410.dp).fillMaxWidth().fillMaxHeight(),
+                )
+            }
+            if (showAdvancedSettings && handle != null) {
+                val devices = remember(handle) { handle.playbackAudioDevices() }
+                val outputStatus by produceState<Pair<String?, String?>>(null to null, handle) {
+                    while (true) {
+                        val decoder = handle.getPropertyString("hwdec-current")?.let {
+                            if (it == "no") "软件解码" else it
+                        }
+                        val audioFormat = handle.getPropertyString("audio-out-params/format")?.let {
+                            if (it.startsWith("spdif")) "直通 · ${it.removePrefix("spdif-")}" else "PCM"
+                        }
+                        value = decoder to audioFormat
+                        delay(750)
+                    }
+                }
+                AdvancedPlaybackPanel(
+                    settings = advancedSettings,
+                    devices = devices,
+                    audioDelayMs = audioDelayMs,
+                    decoderStatus = outputStatus.first,
+                    audioFormat = outputStatus.second,
+                    error = advancedSettingsError,
+                    change = { next ->
+                        if (handle.applyPlaybackSettings(next, advancedSettings)) {
+                            services.saveAdvancedPlaybackSettings(next)
+                            advancedSettings = next
+                            advancedSettingsError = null
+                        } else advancedSettingsError = "播放器无法应用这项设置"
+                    },
+                    changeAudioDelay = { next ->
+                        if (handle.setPropertyDouble("audio-delay", next / 1000.0)) {
+                            audioDelayMs = next
+                            advancedSettingsError = null
+                        } else advancedSettingsError = "播放器无法调整音轨偏移"
+                    },
+                    close = { showAdvancedSettings = false },
                     modifier = Modifier.align(Alignment.CenterEnd).padding(12.dp)
                         .widthIn(max = 410.dp).fillMaxWidth().fillMaxHeight(),
                 )
@@ -416,6 +465,7 @@ internal fun DesktopPlayer(
                             }
                             listOf("字幕调整" to {
                                 refreshSubtitleTracks(handle)
+                                showAdvancedSettings = false
                                 showSubtitleAdjustment = true
                             }, off to turnOff) +
                                 current.tracks.map { (id, title) ->
@@ -430,6 +480,12 @@ internal fun DesktopPlayer(
                                 } +
                                 listOf("添加外挂字幕…" to ::addLocalSubtitle)
                         })
+                    }
+                    if (handle != null && state.mediaStatus == MediaStatus.Ready && !loading) {
+                        TextButton({
+                            showSubtitleAdjustment = false
+                            showAdvancedSettings = !showAdvancedSettings
+                        }, enabled = !subtitleLoading) { Text("高级音画") }
                     }
                     if (playback.request.qualities.size > 1) PlayerMenu("清晰度", {
                         playback.request.qualities.mapIndexed { i, quality ->

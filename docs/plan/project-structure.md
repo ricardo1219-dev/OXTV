@@ -110,6 +110,7 @@ OXTV/
 - **站点协议。** `SpiderSourceClient` 按协议分流。CMS 和扩展 HTTP 的请求参数、JSON 响应、封面补齐和播放地址处理位于 `commonMain`。Desktop 使用 `jvmMain` 的 JAXP 解码 CMS XML，Android 接入时提供平台 XML 解码和 HTTP 请求。
 - **播放。** Desktop 首选 MediaMP + libmpv，Android 首选 Media3 ExoPlayer，每端使用一个播放引擎。共享层负责播放状态、控制条、续播、连播和切源。Desktop 选型需在打包应用中验证带 Cookie 的 HLS、蜘蛛 `/chunk`、MKV 和字幕。
 - **播放解析。** 共享层负责解析服务路由、静态提取和媒体响应判断。平台提供动态网页执行与请求监听，并把媒体地址和实际请求头交给已有播放链路。
+- **高级音画。** 共享层提供设置模型、画质和均衡器预设、调整面板。平台负责读取设备列表、映射引擎参数并保存偏好。
 - **字幕。** 共享层解析 FongMi-TV 的 `subs`，处理匹配、默认选择、样式状态和双轨偏移，并提供调整面板。平台负责文件与字体、外观偏好存储和播放器字幕接口。
 - **Android 设备。** 一个 `androidApp` 模块承载手机、平板和 TV。共享层提供业务与页面状态，Android 接入触控、遥控器和媒体会话。Android Auto 复用共享媒体目录与播放控制。
 
@@ -133,6 +134,8 @@ Desktop 入口先创建 Compose 窗口，然后在后台读取启动设置和播
 共享播放请求保留 FongMi 的 `format`。Desktop 的 `MediaRelay` 使用同一套 OkHttp 会话处理中继鉴权和 Range。`DashManifest` 将 MPD 的资源路径改写到带令牌的回环地址，分段模板仍由 libmpv 展开。
 
 播放页面需要执行脚本时，`DesktopPlaybackSniffer` 通过 JCEF 使用独立的离屏会话，监听媒体响应。找到地址或结束解析后关闭该会话。清单和分片继续走 `MediaRelay`，保留已观察到的鉴权请求头。
+
+Apple Silicon 构建通过 `prepareMacMpvAudioFilters` 校验并编译 FFmpeg 8.0.4 的滤镜库。生成的运行时 JAR 沿用 MediaMP 0.5.3 的 libmpv 和解码库，替换同一 ABI 的 `libavfilter`，并随应用提供均衡器需要的滤镜及 LGPL 许可证。
 
 Desktop 在 `type: 3` 入口按 API 类型分流。Python 站点各用一个 CPython 进程，通过标准输入输出交换消息。QuickJS 站点各用一个 QuickJS 上下文，通过模块加载器解析站点脚本、相对依赖和应用内的 `catvod` SDK。Python 与 QuickJS 通过 `SpiderNetwork` 复用 Desktop OkHttp 会话，通过 `MediaRelay` 处理站点代理。订阅切换会释放运行时，站点的持久数据跨启动保留。Android 接入时继续使用同一 `SpiderRuntime` 接口。
 
@@ -162,6 +165,8 @@ OXTV/
 │       │   │   │   └── NodeConfig.kt
 │       │   │   ├── network/RequestRules.kt
 │       │   │   ├── playback/
+│       │   │   │   ├── AdvancedPlaybackSettings.kt
+│       │   │   │   ├── AdvancedPlaybackPanel.kt
 │       │   │   │   ├── PlaybackHistory.kt
 │       │   │   │   ├── PlaybackHistoryScreen.kt
 │       │   │   │   └── PlaybackLoading.kt
@@ -200,7 +205,9 @@ OXTV/
 │       └── iosTest/kotlin/SharedLogicIOSTest.kt
 ├── desktopApp/
 │   ├── build.gradle.kts
-│   ├── vendor/legacy-android/   Android 桩、来源说明与许可
+│   ├── vendor/
+│   │   ├── legacy-android/     Android 桩、来源说明与许可
+│   │   └── mpv/compile-mac-avfilter.sh
 │   └── src/
 │       ├── main/kotlin/
 │       │   ├── com/znyh/muti/ox/tv/
@@ -208,6 +215,7 @@ OXTV/
 │       │   │   └── desktop/
 │       │   │       ├── DesktopServices.kt
 │       │   │       ├── DesktopPlaybackHistory.kt
+│       │   │       ├── DesktopPlaybackSettings.kt
 │       │   │       ├── DesktopPosters.kt
 │       │   │       ├── DesktopBrowser.kt
 │       │   │       ├── DesktopPlaybackSniffer.kt
@@ -264,6 +272,7 @@ OXTV/
 │       └── test/kotlin/
 │           ├── DesktopServicesTest.kt
 │           ├── DesktopNodeRuntimeTest.kt
+│           ├── DesktopPlaybackSettingsTest.kt
 │           ├── SpiderRuntimeTest.kt
 │           └── MediaRelayTest.kt
 ├── androidApp/

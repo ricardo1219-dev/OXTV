@@ -33,6 +33,35 @@ java {
     targetCompatibility = JavaVersion.VERSION_21
 }
 
+val appleSilicon = System.getProperty("os.name").startsWith("Mac") &&
+    System.getProperty("os.arch") in listOf("aarch64", "arm64")
+val mediaMpMacRuntime = configurations.create("mediaMpMacRuntime") {
+    isCanBeConsumed = false
+    isTransitive = false
+}
+val ffmpegSourceName = "ffmpeg-8.0.4.tar.xz"
+val ffmpegSourceSha256 = "4ac09a40b68b0d5328c195b264ed92021d821bfc26dfba80c3be25c47aec2e3a"
+val ffmpegArchive = layout.buildDirectory.file("mpv/downloads/$ffmpegSourceName")
+val mpvAudioFilters = layout.buildDirectory.dir("mpv/audio-filters")
+val ffmpegCompiler = layout.projectDirectory.file("vendor/mpv/compile-mac-avfilter.sh")
+val offlineBuild = gradle.startParameter.isOffline
+val prepareMacMpvAudioFilters = tasks.register<Exec>("prepareMacMpvAudioFilters") {
+    inputs.file(ffmpegCompiler)
+    inputs.property("sourceSha256", ffmpegSourceSha256)
+    outputs.dir(mpvAudioFilters)
+    commandLine(
+        "/bin/sh", ffmpegCompiler.asFile.path, ffmpegArchive.get().asFile.path, temporaryDir.path,
+        mpvAudioFilters.get().asFile.path, offlineBuild.toString(), ffmpegSourceSha256,
+        "https://ffmpeg.org/releases/$ffmpegSourceName",
+    )
+}
+val macMpvRuntime = tasks.register<Jar>("macMpvRuntime") {
+    dependsOn(prepareMacMpvAudioFilters)
+    archiveBaseName.set("oxtv-mpv-runtime-macos-arm64")
+    from(zipTree(mediaMpMacRuntime.singleFile)) { exclude("libavfilter*.dylib") }
+    from(mpvAudioFilters)
+}
+
 dependencies {
     implementation(project(":shared"))
 
@@ -55,7 +84,12 @@ dependencies {
     runtimeOnly(libs.unidbg.dynarmic)
     runtimeOnly(libs.unidbg.unicorn2)
     implementation(libs.mediamp.mpv)
-    runtimeOnly(libs.mediamp.mpvRuntimeMacosArm64)
+    if (appleSilicon) {
+        add(mediaMpMacRuntime.name, libs.mediamp.mpvRuntimeMacosArm64)
+        runtimeOnly(files(macMpvRuntime))
+    } else {
+        runtimeOnly(libs.mediamp.mpvRuntimeMacosArm64)
+    }
 
     implementation(libs.compose.uiToolingPreview)
     testImplementation(libs.kotlin.test)
