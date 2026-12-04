@@ -63,7 +63,7 @@ internal class DesktopServices(
     ) : AutoCloseable {
         val network = DesktopNetwork(subscription)
         val relay = MediaRelay(network)
-        val runtime = DesktopSpiderRuntime(root, network, relay.proxyEndpoint, relay::legacyProxyUrl)
+        val runtime = DesktopSpiderRuntime(root, network, relay.proxyEndpoint, relay::legacyProxyUrl, relay::archiveProxyUrl)
         private val python = DesktopPythonRuntime(root.resolve("python"), network, relay::legacyProxyUrl)
         private val quickJs = DesktopQuickJsRuntime(root.resolve("quickjs"), network, relay::legacyProxyUrl)
         val client = SpiderSourceClient(object : SpiderRuntime {
@@ -76,6 +76,7 @@ internal class DesktopServices(
         }, HttpSiteClient(::requestSite, CmsXml::parse))
 
         init {
+            relay.archiveProxy = runtime::proxyArchive
             relay.proxy = { siteKey, parameters ->
                 subscription?.sites?.firstOrNull { it.key == siteKey }?.let { site ->
                     when {

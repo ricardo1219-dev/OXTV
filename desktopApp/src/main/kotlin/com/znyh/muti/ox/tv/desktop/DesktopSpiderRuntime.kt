@@ -15,14 +15,18 @@ import kotlinx.coroutines.runInterruptible
 import okhttp3.Request
 import java.io.File
 import java.lang.reflect.InvocationTargetException
+import java.lang.reflect.Method
+import java.lang.reflect.Modifier
 import java.net.URI
 import java.net.URLClassLoader
 import java.security.MessageDigest
 import java.util.HexFormat
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.locks.Lock
+import java.util.concurrent.locks.ReentrantLock
 import java.util.concurrent.locks.ReentrantReadWriteLock
 import java.util.zip.ZipFile
-import kotlin.concurrent.read
 import kotlin.concurrent.write
 
 internal fun Site.isWexConfig(): Boolean = api == "csp_PanConfigGuard"
@@ -32,11 +36,15 @@ internal class DesktopSpiderRuntime(
     private val network: DesktopNetwork,
     private val proxyEndpoint: String? = null,
     private val legacyProxyUrl: (String?) -> String? = { null },
+    private val archiveProxyUrl: (String) -> String? = { null },
 ) : SpiderRuntime, AutoCloseable {
     private val lifecycle = ReentrantReadWriteLock()
     private val loaders = ConcurrentHashMap<SpiderArchive, LoadedArchive>()
+    private val archiveRoutes = ConcurrentHashMap<String, LoadedArchive>()
     private val spiders = ConcurrentHashMap<Site, LoadedSite>()
-    private data class LoadedSite(val spider: Spider, val application: Application)
+    private class LoadedSite(val spider: Spider, val application: Application) {
+        val calls = ReentrantLock()
+    }
     private var closed = false
 
     override suspend fun call(site: Site, operation: SpiderCall): String = runInterruptible(Dispatchers.IO) {
@@ -56,32 +64,37 @@ internal class DesktopSpiderRuntime(
     }
 
     fun proxy(site: Site, params: Map<String, String>): Array<Any>? {
-        if (params["do"] == "pan" && site.isWexConfig()) {
-            // The web route is owned by the archive. The Android-only configuration Spider builds native views.
-            return withArchive(site) { archive ->
-                val context = Application(archive.application.root, archive.original, legacyProxyUrl(site.key))
-                withApplication(context) { archive.bridge?.legacyProxy(params) }
-            }
+        if (params["do"] != "jar") {
+            val reply = withArchive(site) { archive -> archive.proxy(params) }
+            if (reply != null || params["do"] == "pan" && site.isWexConfig()) return reply
         }
-        return withSpider(site) { spider, archive ->
-            val legacy = if (params["do"] != "jar") archive.bridge?.legacyProxy(params) else null
-            legacy ?: spider.proxy(params)
+        return withSpider(site) { spider, _ -> spider.proxy(params) }
+    }
+
+    fun proxyArchive(key: String, params: Map<String, String>): Array<Any>? = withRuntime {
+        archiveRoutes[key]?.let { archive ->
+            archive.run { archive.proxy(params) }
         }
     }
 
     private fun <T> withSpider(site: Site, call: (Spider, LoadedArchive) -> T): T = withArchive(site) { archive ->
         val instance = spiders.computeIfAbsent(site) { createSpider(it, archive) }
-        withApplication(instance.application) {
-            synchronized(instance.spider) { call(instance.spider, archive) }
+        instance.calls.interruptibly {
+            withApplication(instance.application) { call(instance.spider, archive) }
         }
     }
 
-    private fun <T> withArchive(site: Site, call: (LoadedArchive) -> T): T = lifecycle.read {
+    private fun <T> withArchive(site: Site, call: (LoadedArchive) -> T): T = withRuntime {
+        val input = requireNotNull(site.jar) { "站点没有蜘蛛包" }
+        val archive = loaders.computeIfAbsent(input, ::loadArchive)
+        if (Thread.currentThread().isInterrupted) throw InterruptedException()
+        archive.run { call(archive) }
+    }
+
+    private fun <T> withRuntime(call: () -> T): T = lifecycle.readLock().interruptibly {
         check(!closed) { "蜘蛛运行环境已关闭" }
         try {
-            val input = requireNotNull(site.jar) { "站点没有蜘蛛包" }
-            val archive = loaders.computeIfAbsent(input, ::loadArchive)
-            archive.run { call(archive) }
+            call()
         } catch (failure: LinkageError) {
             throw IllegalStateException("蜘蛛依赖 Desktop 暂未兼容的 API：${failure.message}", failure)
         } catch (failure: InvocationTargetException) {
@@ -96,6 +109,13 @@ internal class DesktopSpiderRuntime(
         val original: File,
         val bridge: DesktopNativeBridge?,
     ) : AutoCloseable {
+        var entryPoint: Method? = null
+
+        fun proxy(params: Map<String, String>): Array<Any>? {
+            @Suppress("UNCHECKED_CAST")
+            return bridge?.legacyProxy(params) ?: entryPoint?.invoke(null, params) as? Array<Any>
+        }
+
         fun <T> run(action: () -> T): T {
             fun inArchive(): T {
                 val thread = Thread.currentThread()
@@ -112,9 +132,13 @@ internal class DesktopSpiderRuntime(
 
         override fun close() {
             try {
-                bridge?.close()
+                application.spiderNet?.close()
             } finally {
-                loader.close()
+                try {
+                    bridge?.close()
+                } finally {
+                    loader.close()
+                }
             }
         }
     }
@@ -123,20 +147,31 @@ internal class DesktopSpiderRuntime(
         val name = site.api.removePrefix("csp_")
         require(name.matches(Regex("[A-Za-z_$][A-Za-z0-9_$.]*"))) { "蜘蛛类名无效" }
         val className = "com.github.catvod.spider.$name"
-        val type = Class.forName(className, true, archive.loader).asSubclass(Spider::class.java)
-        val spider = type.getDeclaredConstructor().newInstance()
+        val siteDirectory = root.resolve("sites").resolve(sha256(site.key.encodeToByteArray()))
+        val context = Application(siteDirectory, archive.original, legacyProxyUrl(site.key)).apply {
+            setClassLoader(archive.loader)
+            spiderNet = Net(network, site)
+            spiderLocalRoot = this@DesktopSpiderRuntime.root
+        }
         try {
-            val siteDirectory = root.resolve("sites").resolve(sha256(site.key.encodeToByteArray()))
-            spider.siteKey = site.key
-            spider.net = Net(network, site)
-            spider.local = Local(site.key, root.path)
-            spider.proxyEndpoint = proxyEndpoint
-            val context = Application(siteDirectory, archive.original, legacyProxyUrl(site.key))
-                .apply { setClassLoader(archive.loader) }
-            withApplication(context) { spider.init(context, site.extension) }
-            return LoadedSite(spider, context)
+            return withApplication(context) {
+                val type = Class.forName(className, true, archive.loader).asSubclass(Spider::class.java)
+                val spider = type.getDeclaredConstructor().newInstance()
+                try {
+                    spider.siteKey = site.key
+                    spider.net = context.spiderNet
+                    spider.local = Local(site.key)
+                    spider.proxyEndpoint = proxyEndpoint
+                    spider.init(context, site.extension)
+                    LoadedSite(spider, context)
+                } catch (failure: Throwable) {
+                    runCatching { spider.destroy() }
+                    runCatching { spider.close() }
+                    throw failure
+                }
+            }
         } catch (failure: Throwable) {
-            runCatching { spider.close() }
+            context.spiderNet?.close()
             throw failure
         }
     }
@@ -175,8 +210,13 @@ internal class DesktopSpiderRuntime(
             runCatching { bridge?.close() }
             throw failure
         }
-        val application = Application(root.resolve("application").resolve(hash), original, legacyProxyUrl(null))
-            .apply { setClassLoader(loader) }
+        val route = UUID.randomUUID().toString()
+        val application = Application(root.resolve("application").resolve(hash), original,
+            archiveProxyUrl(route) ?: legacyProxyUrl(null)).apply {
+            setClassLoader(loader)
+            spiderNet = Net(network, null)
+            spiderLocalRoot = this@DesktopSpiderRuntime.root
+        }
         val loaded = LoadedArchive(loader, application, original, bridge)
         try {
             loaded.run {
@@ -184,7 +224,19 @@ internal class DesktopSpiderRuntime(
                 if (loader.findResource(entry.replace('.', '/') + ".class") != null) {
                     Class.forName(entry, true, loader).getMethod("init", Context::class.java).invoke(null, application)
                 }
+                val proxy = "com.github.catvod.spider.Proxy"
+                if (loader.findResource(proxy.replace('.', '/') + ".class") != null) {
+                    try {
+                        loaded.entryPoint = Class.forName(proxy, false, loader).getMethod("proxy", Map::class.java)
+                            .takeIf { Modifier.isStatic(it.modifiers) }
+                    } catch (_: NoSuchMethodException) {
+                        // A package can omit the static proxy.
+                    } catch (_: LinkageError) {
+                        // Keep site loading available when the optional proxy has an unavailable dependency.
+                    }
+                }
             }
+            archiveRoutes[route] = loaded
             return loaded
         } catch (failure: Throwable) {
             runCatching { loaded.close() }
@@ -222,13 +274,25 @@ internal class DesktopSpiderRuntime(
                 }
             } catch (_: Exception) {
                 // Release the remaining archives even if a spider fails to shut down.
+            } finally {
+                instance.application.spiderNet?.close()
             }
         }
         spiders.clear()
+        archiveRoutes.clear()
         loaders.values.forEach { runCatching { it.close() } }
         loaders.clear()
     }
 
+}
+
+private inline fun <T> Lock.interruptibly(action: () -> T): T {
+    lockInterruptibly()
+    try {
+        return action()
+    } finally {
+        unlock()
+    }
 }
 
 private inline fun <T> withApplication(application: Application, action: () -> T): T {

@@ -1,5 +1,6 @@
 package com.github.catvod.net
 
+import android.app.ActivityThread
 import com.znyh.muti.ox.tv.config.Site
 import com.znyh.muti.ox.tv.desktop.DesktopNetwork
 import com.znyh.muti.ox.tv.desktop.readLimited
@@ -12,22 +13,54 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
 import okhttp3.FormBody
+import okhttp3.Call
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import java.util.Base64
+import java.util.UUID
 
-class Net internal constructor(private val network: DesktopNetwork, private val site: Site?) : AutoCloseable {
-    constructor() : this(DesktopNetwork(), null)
+class Net private constructor(
+    private val network: DesktopNetwork, private val site: Site?,
+    private val scope: UUID?, private val parent: Net?,
+) : AutoCloseable {
+    internal constructor(network: DesktopNetwork, site: Site?) : this(network, site, null, null)
+    private constructor(host: Net?) : this(host?.network ?: DesktopNetwork(), host?.site,
+        host?.let { UUID.randomUUID() }, host)
+    constructor() : this(ActivityThread.currentApplication()?.spiderNet)
 
-    fun session(): Net = Net(network, site)
-    fun getCookie(url: String): String = network.cookie(site, url)
-    fun setCookie(url: String, value: String): Boolean = network.setCookie(site, url, value)
+    private val lock = Any()
+    private val children = mutableSetOf<Net>()
+    private val calls = mutableSetOf<Call>()
+    @Volatile private var closed = false
+    internal val dns get() = network.dns
+
+    init {
+        parent?.let {
+            synchronized(it.lock) {
+                it.checkOpen()
+                it.children.add(this)
+            }
+        }
+    }
+
+    fun session(): Net = Net(network, site, UUID.randomUUID(), this)
+
+    fun getCookie(url: String): String = synchronized(lock) {
+        checkOpen()
+        network.cookie(site, url, scope)
+    }
+
+    fun setCookie(url: String, value: String): Boolean = synchronized(lock) {
+        checkOpen()
+        network.setCookie(site, url, value, scope)
+    }
 
     @Throws(java.io.InterruptedIOException::class)
     fun sleep(milliseconds: Long) {
+        checkOpen()
         try {
             Thread.sleep(milliseconds)
         } catch (error: InterruptedException) {
@@ -102,8 +135,8 @@ class Net internal constructor(private val network: DesktopNetwork, private val 
                     ?.value.orEmpty().ifBlank { "application/json; charset=utf-8" }.toMediaType())
         }
         val limit = config["maxBytes"].text()?.toIntOrNull()?.coerceIn(1, BodyLimit) ?: BodyLimit
-        return network.execute(builder.method(method, body).build(), site,
-            config["timeout"].text()?.toIntOrNull(), config["redirect"].text() != "0").use { response ->
+        return execute(builder.method(method, body).build(), config["timeout"].text()?.toIntOrNull(),
+            config["redirect"].text() != "0") { response ->
             val metadata = JsonObject(response.headers.toMultimap().mapValues { (_, values) ->
                 if (values.size == 1) JsonPrimitive(values.first()) else JsonArray(values.map(::JsonPrimitive))
             })
@@ -133,11 +166,46 @@ class Net internal constructor(private val network: DesktopNetwork, private val 
 
     private fun Response.charset() = body.contentType()?.charset(Charsets.UTF_8) ?: Charsets.UTF_8
 
-    private fun text(request: Request, timeout: Int? = null): String = network.execute(request, site, timeout).use {
+    private fun text(request: Request, timeout: Int? = null): String = execute(request, timeout) {
         it.body.byteStream().readLimited(BodyLimit).toString(it.charset())
     }
 
-    override fun close() = Unit
+    private fun checkOpen() = check(!closed) { "蜘蛛网络会话已关闭" }
+
+    private fun <T> execute(
+        request: Request, timeout: Int?, redirect: Boolean = true, read: (Response) -> T,
+    ): T {
+        checkOpen()
+        var current: Call? = null
+        try {
+            return network.execute(request, site, timeout, redirect, cookieScope = scope, onCall = { next ->
+                synchronized(lock) {
+                    checkOpen()
+                    current?.let(calls::remove)
+                    current = next
+                    calls.add(next)
+                }
+            }).use(read)
+        } finally {
+            synchronized(lock) { current?.let(calls::remove) }
+            if (closed) scope?.let(network::forgetCookies)
+        }
+    }
+
+    override fun close() {
+        val owned = synchronized(lock) {
+            if (closed) return
+            closed = true
+            calls.forEach(Call::cancel)
+            calls.clear()
+            children.toList().also { children.clear() }
+        }
+        owned.forEach(Net::close)
+        parent?.let {
+            scope?.let(network::forgetCookies)
+            synchronized(it.lock) { it.children.remove(this) }
+        }
+    }
 
     private companion object {
         const val BodyLimit = 8 * 1024 * 1024

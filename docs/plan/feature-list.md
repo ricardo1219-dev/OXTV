@@ -40,7 +40,7 @@ OXTV KMP 以 FongMi-TV `e296b59` 为功能和协议基准。Desktop 首先交付
 - **QuickJS 蜘蛛。** I02 在 Desktop 接入 FongMi 的 `catvod` SDK 和 ES 模块协议。本地和远程模块使用同一调用链，网络层支持站点请求头、Cookie 会话、缓存、持久化存储及带 Range 的媒体流代理。样本覆盖静态与动态模块、搜索取消后重试、HTML 查询和二进制分片传输。
 - **Node.js 订阅和蜘蛛。** I03 在 Desktop 复用 FongMi 的配置包、回环启动及 HTTP 蜘蛛协议。支持 `index.js.md5` 订阅、两份脚本的 MD5、可选 RSA 签名及已信任密钥校验。同一个 Node.js 进程处理配置和站点请求。本地与 HTTP 样本覆盖签名导入、搜索、详情、带 Range 的代理，以及更新校验失败后继续使用原订阅。Apple Silicon `.app` 中的 Node.js 24.23.0 已用受限 PATH 和无效 `OXTV_NODE` 验证能加载本地订阅。
 - **Wex 蜘蛛配置。** A07 的 Desktop 入口在应用内打开订阅自带的配置页。「夸克」分类默认显示「夸克网盘」登录卡片，「夸克注册」保留独立入口。真实蜘蛛集成测试覆盖夸克卡片顺序、JCEF 页面加载、同源状态回调、二维码 PNG 和设置写盘后回读。Ricardo 已用夸克 App 扫码登录并播放了夸克资源，已确认凭据写入该订阅和蜘蛛包的应用目录。其他网盘、通用 `action` 和 Android 原生弹窗兼容仍待验收。
-- **待验收。** A05/A06 仍需更多真实蜘蛛样本、宿主 API、包并行与切换验证，以及弹幕回调。B01/B03 仍需验证 DoH、代理细节和自定义 `/chunk`。D02–D04 仍需多格式、动态网页嗅探和完整控制实测。
+- **待验收。** A05 已用本地 JAR／DEX 复测包级代理、并行和取消，待补更多真实蜘蛛和原生 JNI 样本。A06 的弹幕回调待接入。B01/B03 仍需验证 DoH、代理细节和自定义 `/chunk`。D02–D04 仍需多格式、动态网页嗅探和完整控制实测。
 - **开发验收。** 使用 `./gradlew :desktopApp:hotRun` 可直接启动 Desktop。上述真实蜘蛛复测走 Desktop 应用使用的同一运行时入口，并通过 Desktop 与共享 JVM 测试。
 - **构建。** Apple Silicon DMG 已生成。打包应用实测打开 MP4、在 Compose 窗口出画并向后跳转 10 秒。Desktop JVM 和 Android 共享逻辑测试已通过。播放器依赖为 MediaMP `0.5.3`、Compose Multiplatform `1.12.2` 和 Material3 `1.12.0-alpha03`。Compose 1.13 的 Skiko 已移除 MediaMP 使用的渲染接口。
 
@@ -51,7 +51,8 @@ OXTV KMP 以 FongMi-TV `e296b59` 为功能和协议基准。Desktop 首先交付
   - 共享 JVM、Desktop 和 Android 主机测试通过。Desktop 用隔离配置和本地样例验证了仓库导入、默认站点、搜索与显示开关、订阅切换和重启恢复。
 - [w] **A03 站点协议** — **已实现，待验收。** Desktop 支持 CMS XML `type: 0`、CMS JSON `type: 1/2`、CatVod `type: 3` 和扩展 HTTP `type: 4`。待分别使用 CMS XML、CMS JSON 和 `type: 4` 样本验收订阅导入、首页、搜索、详情和播放。
 - [x] **A04 Desktop 蜘蛛加载** — 在应用 JVM 内直接加载 JAR，DEX 转 JAR，校验包、缓存转换产物、复用类加载器和站点实例。
-- [ ] **A05 CatVod 运行环境** — **部分完成。** Desktop 已接入包和站点初始化、`Context`、`Net`、`Local`、站点隔离及实例释放，已用 Wex 验证一部分 JNI 兼容。待用更多蜘蛛包验收宿主 API、并行与切换。
+- [w] **A05 CatVod 运行环境** — **Desktop 已实现主要链路，待真实包验收。** 按 FongMi-TV 的加载顺序接入包级 `Init`、站点构造与 `init`、包级静态代理和站点实例代理。包级代理绑定当前类加载器。构造与调用使用站点 `Context`，显式创建的 `Local` 与注入的存储兼容，`Net.session()` 隔离 Cookie 并随所属实例关闭。
+  - 共享 JVM 与 Desktop 离线测试通过。本地 JAR／D8 DEX 样例验证了站点复用、跨站并行、同站点排队取消和转换产物复用。同名类的两个 JAR 分别验证了包初始化和代理路由。现有 Wex JNI 路径保留，真实 Wex 集成与其他 JNI 蜘蛛待复验。
 - [ ] **A06 蜘蛛调用协议** — **部分完成。** 首页推荐、搜索与翻页、详情及取流已接入。分类和直播已有底层调用入口，待补齐应用链路、弹幕回调以及其他站点的空剧集和取流兼容。
 - [ ] **A07 蜘蛛自定义交互兼容** — **部分完成。** Wex 配置中心已接入 Desktop，夸克扫码、凭据保存和播放已有实测。配置页面、登录、扫码和保存由蜘蛛包处理。待补通用 `action`、蜘蛛发起的弹窗、输入与确认回调，并验收其他网盘及最新的内嵌界面。
 

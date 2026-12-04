@@ -1,5 +1,6 @@
 package com.github.catvod.crawler
 
+import android.app.ActivityThread
 import android.content.Context
 import com.github.catvod.net.Net
 import com.github.catvod.utils.Local
@@ -52,6 +53,6 @@ abstract class Spider : AutoCloseable {
     }
 
     companion object {
-        @JvmStatic fun safeDns(): Dns = Dns.SYSTEM
+        @JvmStatic fun safeDns(): Dns = ActivityThread.currentApplication()?.spiderNet?.dns ?: Dns.SYSTEM
     }
 }

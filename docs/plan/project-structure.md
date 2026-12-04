@@ -119,9 +119,9 @@ OXTV/
 
 - `shared` 继续通过 `SpiderRuntime` 执行蜘蛛调用。Desktop 在现有 `DesktopSpiderRuntime` 中识别 Android ARM ELF，普通 JAR 和可转换的 DEX 直接在 JVM 加载。Android 继续使用 ART。
 - Desktop 在初始化前用 dex2jar 转换外层 DEX，并在收到运行时 DEX 时使用同一套进程内转换和构造器修复。兼容桥转发 JNI 调用，`unidbg 0.9.9` 与 dynarmic 运行 Android ELF。宿主保持 JVM 字节码校验，兼容桥的静态状态由每个包的类加载器承载。
-- Desktop 使用旧版可复用的 Android 桩，`Context`、`Application`、`ActivityThread`、Dalvik 类加载器和 CatVod 宿主接口由当前应用提供。CatVod 代理通过当前会话的带令牌路径分发。Wex 的 `GoProxy` 由包级 JNI 兼容层接入 Desktop 回环服务器，提供 `/health` 和普通 HTTP 取流中继。Wex 冷启动会限时等待域名配置写完，地址测速和选择继续由蜘蛛处理。
+- Desktop 使用旧版可复用的 Android 桩，`Context`、`Application`、`ActivityThread`、Dalvik 类加载器和 CatVod 宿主接口由当前应用提供。包级静态代理与站点代理通过带令牌的回环路径分发。包初始化生成的代理地址绑定所在类加载器。Wex 的 `GoProxy` 由包级 JNI 兼容层接入 Desktop 回环服务器，提供 `/health` 和普通 HTTP 取流中继。Wex 冷启动会限时等待域名配置写完，地址测速和选择继续由蜘蛛处理。
 - Wex 配置页由 Desktop 主窗口内的 JCEF 浏览器显示，通过 CatVod 回环代理访问。页面和回调由同一个蜘蛛包处理。关闭配置页可返回原浏览位置。Desktop 提供二维码 PNG 所需的 Android Bitmap 兼容，并将蜘蛛写入的 SharedPreferences 保存在各自 Context 的应用私有目录。
-- 首个验证目标为 Apple Silicon。桥接调用当前按包串行，普通蜘蛛继续走共享搜索调度。更多蜘蛛的包切换、取消和性能待单独验收。类加载隔离负责类身份及状态，原生故障隔离另行评估。
+- 首个验证目标为 Apple Silicon。原生桥接调用按包串行。普通蜘蛛可跨站并行，同站点的排队调用可取消。网络子会话使用独立 Cookie，随站点或包的宿主关闭。类加载隔离负责类身份及状态，原生故障隔离另行评估。
 - A05 验证包初始化、JNI 和运行时 DEX。B01 跟踪真实站点连接，A06/B03 验证取流、中继和播放。网盘配置交互按 A07 接入蜘蛛提供的页面和回调。
 
 ## 当前仓库结构

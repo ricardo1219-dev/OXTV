@@ -23,6 +23,7 @@ import java.net.SocketAddress
 import java.net.SocketTimeoutException
 import java.net.URI
 import java.net.UnknownHostException
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ExecutionException
@@ -85,22 +86,23 @@ internal class DesktopNetwork(subscription: Subscription? = null) {
 
         override fun connectFailed(uri: URI, address: SocketAddress, failure: IOException) = Unit
     }).build()
-    private val sessions = ConcurrentHashMap<String, Pair<OkHttpClient, SessionCookies>>()
+    private val sessions = ConcurrentHashMap<Any, Pair<OkHttpClient, SessionCookies>>()
+    val dns: Dns get() = configured.dns
 
-    private fun session(site: Site?): Pair<OkHttpClient, SessionCookies> =
-        sessions.computeIfAbsent(site?.key.orEmpty()) {
+    private fun session(site: Site?, scope: UUID?): Pair<OkHttpClient, SessionCookies> =
+        sessions.computeIfAbsent(scope ?: site?.key.orEmpty()) {
             val cookies = SessionCookies()
             configured.newBuilder().cookieJar(cookies).build() to cookies
         }
 
-    fun cookie(site: Site?, url: String): String = url.toHttpUrlOrNull()?.let {
-        session(site).second.loadForRequest(it).joinToString("; ") { value -> "${value.name}=${value.value}" }
+    fun cookie(site: Site?, url: String, scope: UUID? = null): String = url.toHttpUrlOrNull()?.let {
+        session(site, scope).second.loadForRequest(it).joinToString("; ") { value -> "${value.name}=${value.value}" }
     }.orEmpty()
 
-    fun setCookie(site: Site?, url: String, cookie: String): Boolean {
+    fun setCookie(site: Site?, url: String, cookie: String, scope: UUID? = null): Boolean {
         val address = url.toHttpUrlOrNull() ?: return false
         val value = Cookie.parse(address, cookie) ?: return false
-        session(site).second.saveFromResponse(address, listOf(value))
+        session(site, scope).second.saveFromResponse(address, listOf(value))
         return true
     }
 
@@ -108,11 +110,16 @@ internal class DesktopNetwork(subscription: Subscription? = null) {
         sessions.remove(site.key)
     }
 
+    fun forgetCookies(scope: UUID) {
+        sessions.remove(scope)
+    }
+
     fun execute(
         request: Request, site: Site? = null, timeoutMs: Int? = null, followRedirects: Boolean = true,
         streaming: Boolean = false, defaultReferer: String? = null, cookiesEnabled: Boolean = true,
+        cookieScope: UUID? = null, onCall: ((Call) -> Unit)? = null,
     ): Response {
-        val client = if (cookiesEnabled) session(site).first else configured
+        val client = if (cookiesEnabled) session(site, cookieScope).first else configured
         var current = request
         repeat(11) { index ->
             val useSite = current.url.sameOrigin(request.url)
@@ -127,6 +134,7 @@ internal class DesktopNetwork(subscription: Subscription? = null) {
                 tag(ExplicitCookies::class.java, cookie?.let(::ExplicitCookies))
             }.build()
             val call = client.newCall(outgoing)
+            onCall?.invoke(call)
             val timeout = timeoutMs?.takeIf { it > 0 } ?: client.callTimeoutMillis
             // A media range can remain active well past the deadline for opening it.
             if (streaming) call.timeout().clearTimeout()

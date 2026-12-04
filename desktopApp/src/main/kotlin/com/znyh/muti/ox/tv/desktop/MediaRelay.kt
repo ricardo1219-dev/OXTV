@@ -58,12 +58,19 @@ internal class MediaRelay(private val network: DesktopNetwork) : AutoCloseable {
     fun legacyProxyUrl(siteKey: String?): String = "$base/proxy/legacy/$secret".toHttpUrl().newBuilder()
         .apply { if (siteKey != null) addPathSegment(siteKey) }.build().toString()
 
+    fun archiveProxyUrl(archive: String): String = "$base/proxy/archive/$secret".toHttpUrl().newBuilder()
+        .addPathSegment(archive).build().toString()
+
     fun spiderConfigUrl(siteKey: String): String = "${legacyProxyUrl(siteKey)}?do=pan&action=config"
 
     private fun hasLegacyToken(url: HttpUrl): Boolean =
         url.pathSegments.take(3) == listOf("proxy", "legacy", secret)
 
+    private fun hasArchiveToken(url: HttpUrl): Boolean =
+        url.pathSegments.take(3) == listOf("proxy", "archive", secret)
+
     @Volatile var proxy: ((String, Map<String, String>) -> Array<Any>?)? = null
+    @Volatile var archiveProxy: ((String, Map<String, String>) -> Array<Any>?)? = null
 
     init {
         server.executor = executor
@@ -77,7 +84,8 @@ internal class MediaRelay(private val network: DesktopNetwork) : AutoCloseable {
         val remote = request.url.toHttpUrl()
         // The local spider proxy has its own access token and upstream request handling.
         if (remote.port == server.address.port && remote.host == "127.0.0.1" &&
-            (hasLegacyToken(remote) || remote.encodedPath == "/proxy" && remote.queryParameter("token") == secret)
+            (hasLegacyToken(remote) || hasArchiveToken(remote) ||
+                remote.encodedPath == "/proxy" && remote.queryParameter("token") == secret)
         ) return request.url
         val manifest = Manifest.fromFormat(request.format) ?: Manifest.fromUrl(remote)
         return register(Target(remote, request.headers, site, manifest))
@@ -217,10 +225,13 @@ internal class MediaRelay(private val network: DesktopNetwork) : AutoCloseable {
     private fun spiderProxy(exchange: HttpExchange) {
         val request = "$base${exchange.requestURI}".toHttpUrl()
         val legacy = hasLegacyToken(request)
-        if (!legacy && (request.queryParameter("token") != secret || request.queryParameter("do") != "jar")) {
+        val archive = hasArchiveToken(request)
+        val scoped = legacy || archive
+        if (!scoped && (request.encodedPath != "/proxy" || request.queryParameter("token") != secret ||
+                request.queryParameter("do") != "jar")) {
             return exchange.sendResponseHeaders(404, -1)
         }
-        if (legacy && request.queryParameter("do") == "pan") {
+        if (scoped && request.queryParameter("do") == "pan") {
             val fetchSite = exchange.requestHeaders.getFirst("Sec-Fetch-Site")
             val origin = exchange.requestHeaders.getFirst("Origin")
             if (exchange.requestHeaders.getFirst("Host") != "127.0.0.1:${server.address.port}" ||
@@ -230,19 +241,20 @@ internal class MediaRelay(private val network: DesktopNetwork) : AutoCloseable {
             exchange.responseHeaders.set("Cache-Control", "no-store")
             exchange.responseHeaders.set("Referrer-Policy", "no-referrer")
         }
-        if (legacy && request.queryParameter("do") == "ck") {
+        if (scoped && request.queryParameter("do") == "ck") {
             exchange.responseHeaders.set("Content-Type", "text/plain")
             return send(exchange, 200, 2, "ok".encodeToByteArray().inputStream())
         }
-        val siteKey = (if (legacy) request.pathSegments.getOrNull(3) else request.queryParameter("siteKey"))
+        val route = (if (scoped) request.pathSegments.getOrNull(3) else request.queryParameter("siteKey"))
             ?: return exchange.sendResponseHeaders(404, -1)
         val parameters = request.queryParameterNames.minus(setOf("token", "siteKey"))
             .associateWith { request.queryParameter(it).orEmpty() }.toMutableMap()
-        parameters["siteKey"] = siteKey
+        if (!archive) parameters["siteKey"] = route
         for (name in listOf("Range", "If-Range", "User-Agent", "Referer", "Origin")) {
             exchange.requestHeaders.getFirst(name)?.let { parameters[name.lowercase()] = it }
         }
-        val response = proxy?.invoke(siteKey, parameters) ?: return exchange.sendResponseHeaders(404, -1)
+        val response = (if (archive) archiveProxy?.invoke(route, parameters) else proxy?.invoke(route, parameters))
+            ?: return exchange.sendResponseHeaders(404, -1)
         val status = response.getOrNull(0) as? Int ?: 502
         (response.getOrNull(1) as? String)?.let { exchange.responseHeaders.set("Content-Type", it) }
         val headers = response.getOrNull(3) as? Map<*, *>

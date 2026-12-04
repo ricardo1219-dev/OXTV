@@ -1,6 +1,7 @@
 package com.znyh.muti.ox.tv.desktop
 
 import android.app.Application
+import com.github.catvod.net.Net
 import com.github.catvod.crawler.Spider
 import com.znyh.muti.ox.tv.config.SpiderArchive
 import com.znyh.muti.ox.tv.config.SubscriptionParser
@@ -8,6 +9,7 @@ import com.znyh.muti.ox.tv.site.SiteResponse
 import com.znyh.muti.ox.tv.spider.SpiderCall
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -42,6 +44,105 @@ import kotlin.test.assertTrue
 import kotlin.time.measureTimedValue
 
 class SpiderRuntimeTest {
+    @Test
+    fun catVodChildSessionKeepsItsOwnCookiesAndClosesWithItsOwner() {
+        val site = SubscriptionParser.parse(
+            """{"sites":[{"type":3,"key":"test","api":"csp_Test"}]}""",
+        ).sites.single()
+        val network = DesktopNetwork()
+        val target = "https://example.test/"
+        Net(network, site).use { parent ->
+            assertTrue(parent.setCookie(target, "login=parent"))
+            val child = parent.session()
+            assertEquals("", child.getCookie(target))
+            assertTrue(child.setCookie(target, "login=child"))
+            assertEquals("login=parent", parent.getCookie(target))
+            assertEquals("login=child", child.getCookie(target))
+            parent.close()
+            assertFailsWith<IllegalStateException> { child.getCookie(target) }
+        }
+    }
+
+    @Test
+    fun callsStaticCatVodProxyWithoutInitializingTheSite() {
+        val directory = Files.createTempDirectory("catvod-proxy-test").toFile()
+        try {
+            val source = directory.resolve("Proxy.java").apply {
+                writeText("""
+                    package com.github.catvod.spider;
+                    import android.app.ActivityThread;
+                    import java.io.ByteArrayInputStream;
+                    import java.io.InputStream;
+                    import java.nio.charset.StandardCharsets;
+                    import java.util.Map;
+                    public class Proxy {
+                        static String endpoint;
+                        public static Object[] proxy(Map<String,String> arguments) {
+                            if (ActivityThread.currentApplication() == null) throw new IllegalStateException("missing context");
+                            InputStream body = arguments.containsKey("endpoint")
+                                ? new ByteArrayInputStream(endpoint.getBytes(StandardCharsets.UTF_8))
+                                : Proxy.class.getClassLoader().getResourceAsStream("marker.txt");
+                            return new Object[]{ 206, "text/plain", body };
+                        }
+                    }
+                """.trimIndent())
+            }
+            val init = directory.resolve("Init.java").apply {
+                writeText("""
+                    package com.github.catvod.spider;
+                    import android.content.Context;
+                    public class Init {
+                        public static void init(Context context) {
+                            if (Proxy.endpoint != null) throw new IllegalStateException("init ran twice");
+                            Proxy.endpoint = com.github.catvod.Proxy.getUrl(true);
+                        }
+                    }
+                """.trimIndent())
+            }
+            val classpath = Spider::class.java.protectionDomain.codeSource.location.toURI().path
+            assertEquals(0, ToolProvider.getSystemJavaCompiler().run(null, null, null,
+                "--release", "8", "-classpath", classpath, "-d", directory.path, source.path, init.path))
+            val jars = listOf("first", "second").map { marker ->
+                directory.resolve("$marker.jar").apply {
+                    JarOutputStream(outputStream()).use { jar ->
+                        for (name in listOf("Proxy", "Init")) {
+                            val entry = "com/github/catvod/spider/$name.class"
+                            jar.putNextEntry(JarEntry(entry))
+                            directory.resolve(entry).inputStream().use { it.copyTo(jar) }
+                        }
+                        jar.putNextEntry(JarEntry("marker.txt"))
+                        jar.write(marker.encodeToByteArray())
+                    }
+                }
+            }
+            val network = DesktopNetwork()
+            MediaRelay(network).use { relay ->
+                DesktopSpiderRuntime(directory.resolve("runtime"), network, relay.proxyEndpoint, relay::legacyProxyUrl,
+                    relay::archiveProxyUrl).use { runtime ->
+                    relay.archiveProxy = runtime::proxyArchive
+                    val endpoints = jars.map { jar ->
+                        val site = SubscriptionParser.parse(
+                            """{"spider":"${jar.toURI()}","sites":[{"type":3,"key":"proxy","api":"csp_NotInArchive"}]}""",
+                            directory.resolve("config.json").toURI().toString(),
+                        ).sites.single()
+                        val response = runtime.proxy(site, mapOf("do" to "media", "endpoint" to "1"))
+                        assertEquals(206, response?.get(0))
+                        (response?.get(2) as java.io.InputStream).bufferedReader().use { it.readText() }
+                    }
+                    assertTrue(endpoints[0] != endpoints[1])
+                    for ((endpoint, name) in endpoints.zip(listOf("first", "second")).reversed()) {
+                        network.execute(Request.Builder().url("$endpoint?do=media").build()).use { response ->
+                            assertEquals(206, response.code)
+                            assertEquals(name, response.body.string())
+                        }
+                    }
+                }
+            }
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
     @Test
     fun opensWexConfigAndPersistsSpiderCallback(): Unit = runBlocking {
         val archive = System.getenv("OXTV_TEST_SPIDER")?.let(::File)
@@ -207,18 +308,27 @@ class SpiderRuntimeTest {
             source.writeText("""
                 package com.github.catvod.spider;
                 import android.content.Context;
+                import com.github.catvod.Runtime;
                 import com.github.catvod.crawler.Spider;
+                import com.github.catvod.utils.Local;
                 public class Fixture extends Spider {
+                    final java.io.File constructorRoot = Runtime.context().getFilesDir();
                     int calls;
                     String extension;
                     public void init(Context context, String extension) {
                         this.extension = extension;
-                        if (!context.getFilesDir().isDirectory()) throw new IllegalStateException();
+                        if (!context.getFilesDir().equals(constructorRoot)) throw new IllegalStateException("wrong site context");
+                        if (local.get("saved") == null) local.set("saved", siteKey);
+                        if (!siteKey.equals(new Local(siteKey).get("saved"))) throw new IllegalStateException("wrong Local scope");
                     }
-                    public String searchContent(String key, boolean quick) {
+                    public String searchContent(String key, boolean quick) throws Exception {
+                        if ("hold".equals(key)) {
+                            new java.io.File(constructorRoot, "waiting").createNewFile();
+                            while (!new java.io.File(constructorRoot, "release").isFile()) Thread.sleep(10);
+                        }
                         return siteKey + ":" + extension + ":" + key + ":" + quick + ":" + (++calls);
                     }
-                    public String searchContent(String key, boolean quick, String page) {
+                    public String searchContent(String key, boolean quick, String page) throws Exception {
                         return searchContent(key, quick) + ":" + page;
                     }
                 }
@@ -255,6 +365,25 @@ class SpiderRuntimeTest {
                     assertEquals("test:auth:hello:true:2:2", it.call(site, SpiderCall.Search("hello", true, 2)))
                     val damaged = site.copy(jar = site.jar?.copy(checksum = "0".repeat(32)))
                     assertFailsWith<IllegalArgumentException> { it.call(damaged, SpiderCall.Search("hello", false, 1)) }
+                    val files = root.resolve("sites/${sha256(site.key.encodeToByteArray())}/files")
+                    files.resolve("waiting").delete()
+                    files.resolve("release").delete()
+                    val holding = async { it.call(site, SpiderCall.Search("hold", false, 1)) }
+                    try {
+                        withTimeout(4_000) {
+                            while (!files.resolve("waiting").isFile) delay(10)
+                        }
+                        val queued = async { it.call(site, SpiderCall.Search("queued", false, 1)) }
+                        withTimeout(4_000) {
+                            assertEquals("other:auth:hello:false:1",
+                                it.call(site.copy(key = "other"), SpiderCall.Search("hello", false, 1)))
+                            queued.cancelAndJoin()
+                        }
+                    } finally {
+                        files.resolve("release").createNewFile()
+                    }
+                    assertEquals("test:auth:hold:false:3", holding.await())
+                    assertEquals("test:auth:again:false:4", it.call(site, SpiderCall.Search("again", false, 1)))
                 }
                 if (archive.extension == "dex") {
                     val artifact = root.resolve("archives").listFiles().orEmpty().single { it.name.endsWith(".converted.jar") }
