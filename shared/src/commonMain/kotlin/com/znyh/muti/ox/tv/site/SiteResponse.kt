@@ -39,6 +39,8 @@ data class MediaRequest(
     val useParseService: Boolean = false,
     val format: String = "",
     val subtitles: List<Subtitle> = emptyList(),
+    val parserHint: String = "",
+    val clickScript: String = "",
 )
 
 object SiteResponse {
@@ -115,6 +117,8 @@ object SiteResponse {
                 Subtitle(address, sub.text("name"), sub.text("lang"), sub.text("format"),
                     sub.text("flag").toIntOrNull() ?: 0)
             }.distinctBy(Subtitle::url),
+            parserHint = prefix.takeIf { it.startsWith("json:") || it.startsWith("parse:") }.orEmpty(),
+            clickScript = root.text("click"),
         )
     }
 

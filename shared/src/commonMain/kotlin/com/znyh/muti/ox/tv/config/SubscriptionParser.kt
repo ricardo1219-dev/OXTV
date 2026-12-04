@@ -30,6 +30,7 @@ data class Site(
     val protocol: SiteProtocol = SiteProtocol.CATVOD,
     val categories: List<String> = emptyList(),
     val playUrl: String = "",
+    val clickScript: String = "",
 ) {
     val isNode: Boolean get() = protocol == SiteProtocol.CATVOD && api.startsWith("node:")
     val isPython: Boolean get() = protocol == SiteProtocol.CATVOD && !isNode && !api.startsWith("csp_") && api.isPythonSource()
@@ -50,7 +51,13 @@ data class Subscription(
 )
 
 data class HostProxies(val hosts: List<String>, val urls: List<String>)
-data class ParseService(val name: String, val type: Int, val url: String, val headers: Map<String, String>)
+data class ParseService(
+    val name: String,
+    val type: Int,
+    val url: String,
+    val headers: Map<String, String>,
+    val clickScript: String = "",
+)
 
 object SubscriptionParser {
     fun parse(text: String, baseUrl: String? = null): Subscription {
@@ -89,7 +96,7 @@ object SubscriptionParser {
                     ?.let { archive(it, baseUrl) },
                 extension, value["header"].headerMap(), value.flag("searchable"),
                 value.flag("quickSearch"), value.text("lang"),
-                protocol, value.strings("categories"), value.text("playUrl").trim(),
+                protocol, value.strings("categories"), value.text("playUrl").trim(), value.text("click"),
             )
         }.distinctBy(Site::key)
         require(sites.isNotEmpty()) { "订阅没有可识别的站点" }
@@ -114,7 +121,7 @@ object SubscriptionParser {
                 val type = value.text("type").toIntOrNull() ?: 0
                 if (type !in 0..1 || url.isBlank()) return@mapNotNull null
                 val headers = value["header"] ?: (value["ext"] as? JsonObject)?.get("header")
-                ParseService(value.text("name"), type, resolveUrl(url, baseUrl), headers.headerMap())
+                ParseService(value.text("name"), type, resolveUrl(url, baseUrl), headers.headerMap(), value.text("click"))
             },
         )
     }

@@ -23,6 +23,7 @@ import com.znyh.muti.ox.tv.subtitle.SubtitleAppearance
 import com.znyh.muti.ox.tv.subtitle.matchingSubtitleNames
 import com.znyh.muti.ox.tv.web.PlaybackResolver
 import com.znyh.muti.ox.tv.web.WebDocument
+import com.znyh.muti.ox.tv.web.isMediaResponse
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
@@ -42,6 +43,7 @@ internal data class DesktopMedia(val url: String, val subtitles: List<Subtitle>)
 internal class DesktopServices(
     private val root: File,
     private val preferences: Preferences = Preferences.userRoot().node("/com/znyh/muti/ox/tv/desktop"),
+    private val browser: DesktopBrowser? = null,
 ) : AutoCloseable {
     private class Session(
         root: File, val subscription: Subscription?, val posterScope: String,
@@ -219,18 +221,24 @@ internal class DesktopServices(
             return session.relay.legacyProxyUrl(site.key).toHttpUrl().newBuilder().encodedQuery(query)
                 .setQueryParameter("do", proxyAction).build().toString()
         }
-        val original = playback.request.copy(url = proxyUrl(playback.request.url))
+        val original = playback.request.copy(url = proxyUrl(playback.request.url),
+            clickScript = site?.clickScript.orEmpty().ifBlank { playback.request.clickScript })
         val originalUrl = requireNotNull(original.url.toHttpUrlOrNull()) { "播放地址需要 HTTP(S) URL" }
-        val resolver = PlaybackResolver { url, headers, useSite ->
+        val resolver = PlaybackResolver(sniff = { web ->
+            try {
+                browser?.sniffPlayback(web) { url -> session.network.cookie(site.takeIf { web.useSite }, url) }
+            } catch (failure: LinkageError) {
+                throw IllegalStateException("当前 Desktop 运行时无法加载网页解析器", failure)
+            }
+        }) { url, headers, useSite ->
             runInterruptible(Dispatchers.IO) {
                 val request = Request.Builder().url(url).apply { headers.forEach { (key, value) -> header(key, value) } }.build()
                 session.network.execute(request, playback.site.takeIf { useSite }).use {
                     check(it.isSuccessful) { "解析服务返回 HTTP ${it.code} " }
                     val contentType = it.header("Content-Type").orEmpty()
-                    val text = if (contentType.startsWith("video/") || contentType.startsWith("audio/") ||
-                        contentType.contains("dash+xml", true) || contentType.contains("mpegurl", true)) ""
-                        else checkNotNull(it.body).byteStream().readLimited(2 * 1024 * 1024).decodeToString()
-                    WebDocument(it.request.url.toString(), contentType, text)
+                    val effectiveUrl = it.request.url.toString()
+                    val text = if (isMediaResponse(effectiveUrl, contentType)) "" else it.peekBody(2 * 1024 * 1024).string()
+                    WebDocument(effectiveUrl, contentType, text)
                 }
             }
         }

@@ -23,6 +23,8 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.jetbrains.cef.JCefAppConfig
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.cef.CefApp
@@ -43,6 +45,7 @@ import java.nio.file.Files
 internal class DesktopBrowser : AutoCloseable {
     private var app: CefApp? = null
     private var profile: File? = null
+    private val initialized = CompletableDeferred<Unit>()
 
     private val config by lazy { runCatching { loadConfig() } }
 
@@ -59,7 +62,7 @@ internal class DesktopBrowser : AutoCloseable {
                 "--main-bundle-path" -> "--main-bundle-path=$helper"
                 else -> arg
             }
-        }.toTypedArray()
+        }.toTypedArray() + "--autoplay-policy=no-user-gesture-required"
         check(CefApp.startup(args)) { "应用内浏览器启动失败" }
         CefApp.addAppHandler(object : CefAppHandlerAdapter(args) {
             override fun stateHasChanged(state: CefApp.CefAppState) {
@@ -81,8 +84,18 @@ internal class DesktopBrowser : AutoCloseable {
         settings.cache_path = directory.absolutePath
         settings.windowless_rendering_enabled = true
         settings.background_color = settings.ColorType(0, 0, 0, 0)
-        return CefApp.getInstance(cef.args, settings, cef.server).also { app = it }.createClient()
+        return CefApp.getInstance(cef.args, settings, cef.server).also { instance ->
+            app = instance
+            instance.onInitialization { state ->
+                if (state == CefApp.CefAppState.INITIALIZED) initialized.complete(Unit)
+            }
+        }.createClient()
     }
+
+    suspend fun awaitInitialization(): Boolean = withTimeoutOrNull(15_000) {
+        initialized.await()
+        true
+    } ?: false
 
     override fun close() {
         val browser = app

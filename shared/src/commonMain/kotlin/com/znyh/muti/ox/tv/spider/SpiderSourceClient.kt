@@ -50,7 +50,7 @@ class SpiderSourceClient(
 
     suspend fun playback(site: Site, flag: String, id: String, flags: List<String>): MediaRequest =
         httpFor(site)?.playback(site, flag, id, flags)
-            ?: SiteResponse.playback(runtime.call(site, SpiderCall.Play(flag, id, flags)))
+            ?: SiteResponse.playback(runtime.call(site, SpiderCall.Play(flag, id, flags)), flag, flags)
 
     private fun httpFor(site: Site): HttpSiteClient? =
         if (site.protocol == SiteProtocol.CATVOD) null else checkNotNull(http) { "当前平台未接入 HTTP 站点" }

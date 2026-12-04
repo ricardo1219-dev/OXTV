@@ -43,8 +43,8 @@ import java.io.File
 
 fun main(args: Array<String>) {
     val root = File(System.getProperty("user.home"), "Library/Application Support/OXTV")
-    DesktopServices(root).use { services ->
-        DesktopBrowser().use { browser -> desktopApplication(args, browser, services) }
+    DesktopBrowser().use { browser ->
+        DesktopServices(root, browser = browser).use { services -> desktopApplication(args, browser, services) }
     }
 }
 
