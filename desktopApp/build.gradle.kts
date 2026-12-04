@@ -55,11 +55,28 @@ val prepareMacMpvAudioFilters = tasks.register<Exec>("prepareMacMpvAudioFilters"
         "https://ffmpeg.org/releases/$ffmpegSourceName",
     )
 }
-val macMpvRuntime = tasks.register<Jar>("macMpvRuntime") {
+val edrNative = layout.buildDirectory.dir("mpv/edr")
+val edrSources = layout.projectDirectory.dir("vendor/mpv")
+val prepareMacMpvEdr = tasks.register<Exec>("prepareMacMpvEdr") {
     dependsOn(prepareMacMpvAudioFilters)
+    inputs.files(
+        edrSources.file("compile-mac-edr.sh"), edrSources.file("macos-edr.patch"),
+        edrSources.file("macos_edr.h"), mediaMpMacRuntime,
+    )
+    outputs.dir(edrNative)
+    commandLine(
+        "/bin/sh", edrSources.file("compile-mac-edr.sh").asFile.path,
+        layout.buildDirectory.dir("mpv/downloads").get().asFile.path, temporaryDir.path, edrNative.get().asFile.path,
+        desktopJbr.get().metadata.installationPath.asFile.path, mediaMpMacRuntime.singleFile.path,
+        ffmpegArchive.get().asFile.path, offlineBuild.toString(),
+    )
+}
+val macMpvRuntime = tasks.register<Jar>("macMpvRuntime") {
+    dependsOn(prepareMacMpvAudioFilters, prepareMacMpvEdr)
     archiveBaseName.set("oxtv-mpv-runtime-macos-arm64")
-    from(zipTree(mediaMpMacRuntime.singleFile)) { exclude("libavfilter*.dylib") }
+    from(zipTree(mediaMpMacRuntime.singleFile)) { exclude("libavfilter*.dylib", "libmediampv.dylib") }
     from(mpvAudioFilters)
+    from(edrNative)
 }
 
 dependencies {

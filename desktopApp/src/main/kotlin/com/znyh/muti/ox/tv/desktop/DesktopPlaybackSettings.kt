@@ -22,9 +22,9 @@ internal fun AdvancedPlaybackSettings.mpvOptions(): Map<String, String> = mapOf(
         PictureSize.Standard -> "4:3"
         else -> "no"
     },
-    "target-trc" to if (videoOutput == VideoOutput.Sdr) "srgb" else "auto",
-    "target-prim" to if (videoOutput == VideoOutput.Sdr) "bt.709" else "auto",
-    "tone-mapping" to if (videoOutput == VideoOutput.Sdr) "hable" else "auto",
+    "target-trc" to if (videoOutput == VideoOutput.Auto) "auto" else "srgb",
+    "target-prim" to if (videoOutput == VideoOutput.Auto) "auto" else "bt.709",
+    "tone-mapping" to if (videoOutput == VideoOutput.Auto) "auto" else "hable",
     "brightness" to video.brightness.toString(),
     "contrast" to video.contrast.toString(),
     "saturation" to video.saturation.toString(),

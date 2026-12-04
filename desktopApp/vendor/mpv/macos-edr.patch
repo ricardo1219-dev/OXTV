@@ -1,0 +1,70 @@
+--- render_macos.mm
++++ render_macos.mm
+@@ -46,6 +46,8 @@
+ 
+ #include "surface_ring.h"
+ #include "log.h"
++#include "handle_registry.h"
++#include "macos_edr.h"
+ 
+ #ifndef GL_BGRA
+ #define GL_BGRA 0x80E1
+@@ -81,6 +83,9 @@
+     ~macos_renderer() override { shutdown(); }
+ 
+     bool create();
++    bool update_hdr(id window, CGRect pixels, float min_nits, float max_nits) {
++        return edr_.setViewport(window, pixels, min_nits, max_nits);
++    }
+ 
+     bool set_readback_surface_config(int width, int height) override {
+         return request_config(width, height, 0, true);
+@@ -94,7 +99,10 @@
+         CGLSetCurrentContext(cgl_context_);
+         return true;
+     }
+-    void on_thread_exit() override { CGLSetCurrentContext(nullptr); }
++    void on_thread_exit() override {
++        edr_.releaseGl();
++        CGLSetCurrentContext(nullptr);
++    }
+     void after_shutdown() override;
+     // MTLTextures are created on the consumer-provided MTLDevice (0 = system default,
+     // or none when the system has no Metal device).
+@@ -117,6 +125,7 @@
+     bool render_frame_pixels_on_render_thread(int width, int height, std::vector<uint32_t> &pixels) override;
+ 
+ private:
++    MacosEdrOutput edr_;
+     CGLContextObj cgl_context_ = nullptr;
+     id<MTLDevice> mtl_device_ = nil;  // strong (ARC)
+     // CPU readback: the render thread owns readback_scratch_; readback_latest_ is swapped
+@@ -283,6 +292,13 @@
+ 
+ bool macos_renderer::render_into(const macos_buffer &buffer) {
+     if (!render_context_ || !buffer.fbo) return false;
++    if (edr_.active()) {
++        if (!edr_.render(cgl_context_, render_context_)) {
++            edr_.reportFailure();
++            LOG(&owner_, LOG_LEVEL_WARN, "HDR surface failed, resuming SDR output");
++        }
++        return false; // The frame went to CAMetalLayer, so do not publish the unused SDR slot.
++    }
+ 
+     mpv_opengl_fbo fbo{(int) buffer.fbo, buffer_width_, buffer_height_, 0};
+     // No FLIP_Y: mpv then writes the image top-down in surface memory (row 0 = top),
+@@ -444,4 +460,14 @@
+ 
+ } // namespace mediampv
+ 
++extern "C" JNIEXPORT jboolean JNICALL
++Java_com_znyh_muti_ox_tv_desktop_MacosHdrBridge_updateViewport(
++    JNIEnv *, jobject, jlong player, jlong window, jint x, jint y, jint width, jint height, jfloat min_nits, jfloat max_nits) {
++    auto handle = mediampv::find_handle(player);
++    if (!handle) return false;
++    auto renderer = std::dynamic_pointer_cast<mediampv::macos_renderer>(handle->renderer());
++    return renderer && renderer->update_hdr((__bridge id)(void *)(uintptr_t)window,
++        CGRectMake(x, y, width, height), min_nits, max_nits);
++}
++
+ #endif // __APPLE__

@@ -43,6 +43,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
@@ -315,8 +318,16 @@ internal fun DesktopPlayer(
                     style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
-        Box(Modifier.weight(1f).fillMaxWidth().background(Color.Black).hoverable(videoInteraction), contentAlignment = Alignment.Center) {
+        var videoBounds by remember { mutableStateOf<Rect?>(null) }
+        Box(Modifier.weight(1f).fillMaxWidth().background(Color.Black).hoverable(videoInteraction)
+            .onGloballyPositioned { videoBounds = it.boundsInWindow() }, contentAlignment = Alignment.Center) {
             MpvMediampPlayerSurface(player, Modifier.fillMaxSize())
+            NativeHdrPresentation(
+                handle, advancedSettings.videoOutput,
+                visible = state.mediaStatus == MediaStatus.Ready && !loading && !openingEpisode &&
+                    !state.isLoadingOrBuffering && !seeking && !showSubtitleAdjustment && !showAdvancedSettings,
+                bounds = videoBounds,
+            )
             val message = error ?: (state.mediaStatus as? MediaStatus.Error)?.error?.message
             if (message != null) Text(message, color = Color.White, modifier = Modifier.padding(20.dp))
             else if (openingEpisode || loading || state.isLoadingOrBuffering || seeking && state.mediaStatus == MediaStatus.Ready) {
@@ -377,6 +388,7 @@ internal fun DesktopPlayer(
                     audioDelayMs = audioDelayMs,
                     decoderStatus = outputStatus.first,
                     audioFormat = outputStatus.second,
+                    nativeHdrSupported = MacosHdrBridge.supported,
                     error = advancedSettingsError,
                     change = { next ->
                         if (handle.applyPlaybackSettings(next, advancedSettings)) {

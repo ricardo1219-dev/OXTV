@@ -42,6 +42,7 @@ fun AdvancedPlaybackPanel(
     audioDelayMs: Int,
     decoderStatus: String?,
     audioFormat: String?,
+    nativeHdrSupported: Boolean,
     error: String?,
     change: (AdvancedPlaybackSettings) -> Unit,
     changeAudioDelay: (Int) -> Unit,
@@ -69,7 +70,7 @@ fun AdvancedPlaybackPanel(
                 when (tab) {
                     0 -> PictureControls(settings, change)
                     1 -> AudioControls(settings, audioDelayMs, change, changeAudioDelay)
-                    else -> OutputControls(settings, devices, decoderStatus, audioFormat, change)
+                    else -> OutputControls(settings, devices, decoderStatus, audioFormat, nativeHdrSupported, change)
                 }
             }
         }
@@ -127,11 +128,13 @@ private fun OutputControls(
     devices: List<PlaybackAudioDevice>,
     decoderStatus: String?,
     audioFormat: String?,
+    nativeHdrSupported: Boolean,
     change: (AdvancedPlaybackSettings) -> Unit,
 ) {
     Choice("解码模式", settings.decoder.label, VideoDecoder.entries.map { it to it.label }) { change(settings.copy(decoder = it)) }
     decoderStatus?.let { Text("当前解码 · $it", style = MaterialTheme.typography.bodySmall) }
-    Choice("HDR 色彩输出", settings.videoOutput.label, VideoOutput.entries.map { it to it.label }) { change(settings.copy(videoOutput = it)) }
+    val videoOutputs = VideoOutput.entries.filter { it != VideoOutput.NativeHdr || nativeHdrSupported }
+    Choice("HDR 色彩输出", settings.videoOutput.label, videoOutputs.map { it to it.label }) { change(settings.copy(videoOutput = it)) }
     Choice("音频设备", devices.firstOrNull { it.id == settings.audioDevice }?.name ?: "设备不可用",
         devices.map { it.id to it.name }) { change(settings.copy(audioDevice = it)) }
     Choice("声道", settings.audioLayout.label, AudioLayout.entries.map { it to it.label }) { change(settings.copy(audioLayout = it)) }

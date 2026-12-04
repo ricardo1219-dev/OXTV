@@ -3,6 +3,7 @@ package com.znyh.muti.ox.tv.desktop
 import com.znyh.muti.ox.tv.playback.AdvancedPlaybackSettings
 import com.znyh.muti.ox.tv.playback.AudioPreset
 import com.znyh.muti.ox.tv.playback.PictureSize
+import com.znyh.muti.ox.tv.playback.VideoOutput
 import com.znyh.muti.ox.tv.playback.VideoPreset
 import kotlin.test.Test
 import kotlin.test.assertContains
@@ -11,6 +12,14 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class DesktopPlaybackSettingsTest {
+    @Test
+    fun nativeHdrUsesSdrOptionsUntilAnEdrSurfaceIsAvailable() {
+        assertEquals(
+            AdvancedPlaybackSettings(videoOutput = VideoOutput.Sdr).mpvOptions(),
+            AdvancedPlaybackSettings(videoOutput = VideoOutput.NativeHdr).mpvOptions(),
+        )
+    }
+
     @Test
     fun appliesFongMiPresetGainsWithHeadroomAndOnlyFiltersPcm() {
         val settings = AdvancedPlaybackSettings(audioGains = AudioPreset.Bass.gains, video = VideoPreset.Cinema.tuning)

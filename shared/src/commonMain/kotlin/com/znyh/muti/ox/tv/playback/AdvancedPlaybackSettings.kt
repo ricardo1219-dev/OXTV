@@ -9,7 +9,7 @@ enum class PictureSize(val label: String) {
 }
 
 enum class VideoOutput(val label: String) {
-    Auto("自动"), Sdr("映射到 SDR"),
+    Auto("自动"), Sdr("映射到 SDR"), NativeHdr("原生 HDR"),
 }
 
 enum class AudioLayout(val label: String) {

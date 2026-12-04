@@ -110,7 +110,7 @@ OXTV/
 - **站点协议。** `SpiderSourceClient` 按协议分流。CMS 和扩展 HTTP 的请求参数、JSON 响应、封面补齐和播放地址处理位于 `commonMain`。Desktop 使用 `jvmMain` 的 JAXP 解码 CMS XML，Android 接入时提供平台 XML 解码和 HTTP 请求。
 - **播放。** Desktop 首选 MediaMP + libmpv，Android 首选 Media3 ExoPlayer，每端使用一个播放引擎。共享层负责播放状态、控制条、续播、连播和切源。Desktop 选型需在打包应用中验证带 Cookie 的 HLS、蜘蛛 `/chunk`、MKV 和字幕。
 - **播放解析。** 共享层负责解析服务路由、静态提取和媒体响应判断。平台提供动态网页执行与请求监听，并把媒体地址和实际请求头交给已有播放链路。
-- **高级音画。** 共享层提供设置模型、画质和均衡器预设、调整面板。平台负责读取设备列表、映射引擎参数并保存偏好。
+- **高级音画。** 共享层提供设置模型、画质和均衡器预设、调整面板。平台负责读取设备列表、映射引擎参数并保存偏好。Apple Silicon Desktop 通过同一 libmpv 解码器将 HDR 帧输出至窗口内的 Metal EDR 图层，SDR 屏沿用 Compose 显示路径。
 - **字幕。** 共享层解析 FongMi-TV 的 `subs`，处理匹配、默认选择、样式状态和双轨偏移，并提供调整面板。平台负责文件与字体、外观偏好存储和播放器字幕接口。
 - **Android 设备。** 一个 `androidApp` 模块承载手机、平板和 TV。共享层提供业务与页面状态，Android 接入触控、遥控器和媒体会话。Android Auto 复用共享媒体目录与播放控制。
 
@@ -207,7 +207,11 @@ OXTV/
 │   ├── build.gradle.kts
 │   ├── vendor/
 │   │   ├── legacy-android/     Android 桩、来源说明与许可
-│   │   └── mpv/compile-mac-avfilter.sh
+│   │   └── mpv/
+│   │       ├── compile-mac-avfilter.sh
+│   │       ├── compile-mac-edr.sh
+│   │       ├── macos-edr.patch    MediaMP macOS 渲染器接入补丁
+│   │       └── macos_edr.h        AppKit、Metal 与 IOSurface 显示桥
 │   └── src/
 │       ├── main/kotlin/
 │       │   ├── com/znyh/muti/ox/tv/
@@ -237,6 +241,7 @@ OXTV/
 │       │   │       ├── MediaRelay.kt
 │       │   │       ├── DashManifest.kt
 │       │   │       ├── DesktopSubtitleControls.kt
+│       │   │       ├── MacosHdrBridge.kt
 │       │   │       └── DesktopPlayer.kt
 │       │   ├── android/
 │       │   │   ├── app/ActivityThread.kt、Application.kt
