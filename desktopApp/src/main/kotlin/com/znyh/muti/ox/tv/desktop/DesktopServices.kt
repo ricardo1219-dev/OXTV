@@ -18,6 +18,9 @@ import com.znyh.muti.ox.tv.site.SiteHttpResponse
 import com.znyh.muti.ox.tv.spider.SpiderCall
 import com.znyh.muti.ox.tv.spider.SpiderRuntime
 import com.znyh.muti.ox.tv.spider.SpiderSourceClient
+import com.znyh.muti.ox.tv.subtitle.Subtitle
+import com.znyh.muti.ox.tv.subtitle.SubtitleAppearance
+import com.znyh.muti.ox.tv.subtitle.matchingSubtitleNames
 import com.znyh.muti.ox.tv.web.PlaybackResolver
 import com.znyh.muti.ox.tv.web.WebDocument
 import kotlinx.coroutines.Dispatchers
@@ -33,6 +36,8 @@ import java.security.MessageDigest
 import java.util.HexFormat
 import java.util.concurrent.Executors
 import java.util.prefs.Preferences
+
+internal data class DesktopMedia(val url: String, val subtitles: List<Subtitle>)
 
 internal class DesktopServices(
     private val root: File,
@@ -189,11 +194,16 @@ internal class DesktopServices(
         return SearchSession(subscription, next.client, configUrls, historyScope)
     }
 
-    suspend fun mediaUrl(playback: Playback): String {
-        if (playback.localFile) {
+    suspend fun prepareMedia(playback: Playback): DesktopMedia {
+        if (playback.localFile) return withContext(Dispatchers.IO) {
             val file = File(URI(playback.request.url))
             require(file.isFile && file.canRead()) { "无法读取媒体文件" }
-            return file.absolutePath
+            val neighbors = file.absoluteFile.parentFile?.listFiles().orEmpty()
+                .filter { it.isFile && it.canRead() }.associateBy(File::getName)
+            val subtitles = matchingSubtitleNames(file.name, neighbors.keys).map { name ->
+                Subtitle(neighbors.getValue(name).absolutePath, name.substringBeforeLast('.'))
+            }
+            DesktopMedia(file.absolutePath, subtitles)
         }
         val session = current
         val site = playback.site
@@ -203,13 +213,14 @@ internal class DesktopServices(
             site?.isPython == true -> "py"
             else -> null
         }
-        val original = if (site != null && proxyAction != null && playback.request.url.startsWith("proxy://")) {
-            val query = playback.request.url.removePrefix("proxy://").removePrefix("?")
-            val address = session.relay.legacyProxyUrl(site.key).toHttpUrl().newBuilder().encodedQuery(query)
-                .setQueryParameter("do", proxyAction).build()
-            playback.request.copy(url = address.toString())
-        } else playback.request
-        require(original.url.toHttpUrlOrNull() != null) { "播放地址需要 HTTP(S) URL" }
+        fun proxyUrl(value: String): String {
+            if (site == null || proxyAction == null || !value.startsWith("proxy://")) return value
+            val query = value.removePrefix("proxy://").removePrefix("?")
+            return session.relay.legacyProxyUrl(site.key).toHttpUrl().newBuilder().encodedQuery(query)
+                .setQueryParameter("do", proxyAction).build().toString()
+        }
+        val original = playback.request.copy(url = proxyUrl(playback.request.url))
+        val originalUrl = requireNotNull(original.url.toHttpUrlOrNull()) { "播放地址需要 HTTP(S) URL" }
         val resolver = PlaybackResolver { url, headers, useSite ->
             runInterruptible(Dispatchers.IO) {
                 val request = Request.Builder().url(url).apply { headers.forEach { (key, value) -> header(key, value) } }.build()
@@ -225,10 +236,21 @@ internal class DesktopServices(
         }
         val request = resolver.resolve(original, session.subscription?.parsers.orEmpty())
         val target = checkNotNull(request.url.toHttpUrlOrNull()) { "解析结果需要 HTTP(S) URL" }
-        val getFromSite = playback.site?.takeIf {
-            original.url.toHttpUrlOrNull()?.sameOrigin(target) == true
-        }
-        return session.relay.open(request, getFromSite)
+        val getFromSite = site?.takeIf { originalUrl.sameOrigin(target) }
+        val subtitles = request.subtitles.mapNotNull { subtitle ->
+            val url = originalUrl.resolve(proxyUrl(subtitle.url)) ?: return@mapNotNull null
+            val sameOrigin = originalUrl.sameOrigin(url)
+            val headers = when {
+                target.sameOrigin(url) -> request.headers
+                sameOrigin -> original.headers
+                else -> emptyMap()
+            }
+            val name = subtitle.name.ifBlank { url.pathSegments.lastOrNull().orEmpty().ifBlank { "外挂字幕" } }
+            val address = session.relay.open(original.copy(url = url.toString(), headers = headers, format = ""),
+                site.takeIf { sameOrigin })
+            subtitle.copy(url = address, name = name)
+        }.distinctBy(Subtitle::url)
+        return DesktopMedia(session.relay.open(request, getFromSite), subtitles)
     }
 
     fun savedSubscriptionUrl(): String? = preferences.get(SubscriptionUrlKey, null)
@@ -263,6 +285,12 @@ internal class DesktopServices(
 
     fun savePrivatePlayback(enabled: Boolean) {
         preferences.putBoolean("privatePlayback", enabled)
+    }
+
+    fun subtitleAppearance(): SubtitleAppearance = preferences.node("subtitleAppearance").readSubtitleAppearance()
+
+    fun saveSubtitleAppearance(appearance: SubtitleAppearance, previous: SubtitleAppearance) {
+        preferences.node("subtitleAppearance").writeSubtitleAppearance(appearance, previous)
     }
 
     override fun close() {

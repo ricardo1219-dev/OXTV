@@ -139,7 +139,8 @@ private fun desktopApplication(args: Array<String>, browser: DesktopBrowser, ser
                             episodeError = state.playbackError,
                             previousEpisode = { model.previousEpisode(playback) },
                             nextEpisode = { model.nextEpisode(playback) },
-                            recordPlayback = { model.recordPlayback(playback, it) })
+                            recordPlayback = { model.recordPlayback(playback, it) },
+                            pickSubtitle = { selectFile(window, "选择外挂字幕") })
                     }
                 }
             }

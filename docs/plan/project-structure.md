@@ -109,6 +109,7 @@ OXTV/
 - **网络、Web 和存储。** 请求策略、网页规则、文件读写和数据迁移放在 `commonMain`。平台提供 HTTP 引擎、浏览器、应用目录和系统凭据存储。共享层负责决定请求规则。Desktop 的订阅、CMS、扩展 HTTP、CatVod、解析服务和媒体中继使用同一套 OkHttp 请求适配。
 - **站点协议。** `SpiderSourceClient` 按协议分流。CMS 和扩展 HTTP 的请求参数、JSON 响应、封面补齐和播放地址处理位于 `commonMain`。Desktop 使用 `jvmMain` 的 JAXP 解码 CMS XML，Android 接入时提供平台 XML 解码和 HTTP 请求。
 - **播放。** Desktop 首选 MediaMP + libmpv，Android 首选 Media3 ExoPlayer，每端使用一个播放引擎。共享层负责播放状态、控制条、续播、连播和切源。Desktop 选型需在打包应用中验证带 Cookie 的 HLS、蜘蛛 `/chunk`、MKV 和字幕。
+- **字幕。** 共享层解析 FongMi-TV 的 `subs`，处理匹配、默认选择、样式状态和双轨偏移，并提供调整面板。平台负责文件与字体、外观偏好存储和播放器字幕接口。
 - **Android 设备。** 一个 `androidApp` 模块承载手机、平板和 TV。共享层提供业务与页面状态，Android 接入触控、遥控器和媒体会话。Android Auto 复用共享媒体目录与播放控制。
 
 ### Desktop JNI 兼容
@@ -165,6 +166,10 @@ OXTV/
 │       │   │   │   ├── HttpSiteClient.kt
 │       │   │   │   └── SiteResponse.kt
 │       │   │   ├── spider/SpiderSourceClient.kt
+│       │   │   ├── subtitle/
+│       │   │   │   ├── Subtitle.kt
+│       │   │   │   ├── SubtitleAdjustment.kt
+│       │   │   │   └── SubtitleAdjustmentPanel.kt
 │       │   │   ├── search/
 │       │   │   │   ├── SearchService.kt
 │       │   │   │   ├── SearchViewModel.kt
@@ -184,6 +189,7 @@ OXTV/
 │       │   ├── PlaybackHistoryTest.kt
 │       │   ├── SharedCommonTest.kt
 │       │   ├── SearchServiceTest.kt
+│       │   ├── SubtitleAdjustmentTest.kt
 │       │   └── SubscriptionTest.kt
 │       ├── androidHostTest/kotlin/SharedLogicAndroidHostTest.kt
 │       ├── jvmTest/kotlin/SharedLogicDesktopTest.kt
@@ -217,6 +223,7 @@ OXTV/
 │       │   │       ├── DesktopNetwork.kt
 │       │   │       ├── MediaRelay.kt
 │       │   │       ├── DashManifest.kt
+│       │   │       ├── DesktopSubtitleControls.kt
 │       │   │       └── DesktopPlayer.kt
 │       │   ├── android/
 │       │   │   ├── app/ActivityThread.kt、Application.kt

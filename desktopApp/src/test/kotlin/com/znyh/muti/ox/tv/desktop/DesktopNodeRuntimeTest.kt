@@ -76,7 +76,7 @@ class DesktopNodeRuntimeTest {
                 assertEquals("Node 仙逆 2", remote.client.search(site, "仙逆", true, 2).items.single().name)
                 val line = remote.client.detail(site, "42").lines.single()
                 val media = remote.client.playback(site, line.flag, line.episodes.single().id, emptyList())
-                val relay = services.mediaUrl(Playback(media, site))
+                val relay = services.prepareMedia(Playback(media, site)).url
                 OkHttpClient().newCall(Request.Builder().url(relay).header("Range", "bytes=1-2").build()).execute().use {
                     assertEquals(206, it.code)
                     assertEquals("bytes 1-2/4", it.header("Content-Range"))

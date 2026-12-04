@@ -4,6 +4,7 @@ import com.znyh.muti.ox.tv.config.array
 import com.znyh.muti.ox.tv.config.headerMap
 import com.znyh.muti.ox.tv.config.jsonObject
 import com.znyh.muti.ox.tv.config.text
+import com.znyh.muti.ox.tv.subtitle.Subtitle
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -37,6 +38,7 @@ data class MediaRequest(
     val qualities: List<Quality> = emptyList(),
     val useParseService: Boolean = false,
     val format: String = "",
+    val subtitles: List<Subtitle> = emptyList(),
 )
 
 object SiteResponse {
@@ -108,6 +110,11 @@ object SiteResponse {
             options,
             explicitParser || needsParsing && prefix.isEmpty() && root.text("flag").ifBlank { flag } in parseFlags,
             format = root.text("format"),
+            subtitles = root.array("subs").filterIsInstance<JsonObject>().mapNotNull { sub ->
+                val address = sub.text("url").trim().takeIf(String::isNotEmpty) ?: return@mapNotNull null
+                Subtitle(address, sub.text("name"), sub.text("lang"), sub.text("format"),
+                    sub.text("flag").toIntOrNull() ?: 0)
+            }.distinctBy(Subtitle::url),
         )
     }
 

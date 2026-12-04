@@ -99,8 +99,11 @@ class DesktopServicesTest {
                     }
                     detailContent(ids) { return {list:[{vod_id:ids[0],vod_name:title,
                         vod_play_from:'line',vod_play_url:'正片${'$'}opaque'}]}; }
-                    playerContent(flag, id) { return {url:this.proxyUrl({id})}; }
+                    playerContent(flag, id) {
+                        return {url:this.proxyUrl({id}), subs:[{url:this.proxyUrl({id:'subtitle'}), name:'试读', lang:'zh'}]};
+                    }
                     async proxy(params) {
+                        if (params.id === 'subtitle') return [200, 'text/vtt', 'WEBVTT\n\n00:00.000 --> 00:02.000\n试读\n'];
                         if (params.id !== 'opaque') return [404, 'text/plain', ''];
                         const {code, contentType, stream, headers} = await this.net.stream(
                             this.endpoint + '/media', {headers: {Range:params.range}});
@@ -120,11 +123,18 @@ class DesktopServicesTest {
                 assertEquals("QuickJS已加载视频影片2true", session.client.search(site, "仙逆", true, 2).items.single().name)
                 val line = session.client.detail(site, "7").lines.single()
                 val media = session.client.playback(site, line.flag, line.episodes.single().id, emptyList())
-                val url = services.mediaUrl(Playback(media, site))
-                OkHttpClient().newCall(Request.Builder().url(url).header("Range", "bytes=1-2").build()).execute().use {
+                val source = services.prepareMedia(Playback(media, site))
+                OkHttpClient().newCall(Request.Builder().url(source.url).header("Range", "bytes=1-2").build()).execute().use {
                     assertEquals(206, it.code)
                     assertEquals("bytes 1-2/4", it.header("Content-Range"))
                     assertEquals(listOf(0xff.toByte(), 0x01.toByte()), it.body.bytes().toList())
+                }
+                val subtitle = source.subtitles.single()
+                assertEquals("试读", subtitle.name)
+                OkHttpClient().newCall(Request.Builder().url(subtitle.url).build()).execute().use {
+                    assertEquals(200, it.code)
+                    assertEquals("text/vtt", it.header("Content-Type"))
+                    assertEquals("WEBVTT\n\n00:00.000 --> 00:02.000\n试读\n", it.body.string())
                 }
                 assertFailsWith<TimeoutCancellationException> {
                     withTimeout(500) { session.client.search(site, "slow", false, 1) }
@@ -193,7 +203,7 @@ class DesktopServicesTest {
                 val title = session.client.detail(site, "id")
                 val line = title.lines.single()
                 val media = session.client.playback(site, line.flag, line.episodes.single().id, emptyList())
-                val url = services.mediaUrl(Playback(media, site))
+                val url = services.prepareMedia(Playback(media, site)).url
                 OkHttpClient().newCall(Request.Builder().url(url).header("Range", "bytes=1-2").build()).execute().use {
                     assertEquals(206, it.code)
                     assertEquals("bytes 1-2/4", it.header("Content-Range"))

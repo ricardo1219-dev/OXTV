@@ -68,6 +68,9 @@ class HttpSiteClient(
                     url = resolveUrl(media.url, response.url),
                     headers = media.headers.ifEmpty { site.headers },
                     qualities = media.qualities.map { it.copy(url = resolveUrl(it.url, response.url)) },
+                    subtitles = media.subtitles.mapNotNull { subtitle ->
+                        runCatching { subtitle.copy(url = resolveUrl(subtitle.url, response.url)) }.getOrNull()
+                    },
                 )
             }
         }

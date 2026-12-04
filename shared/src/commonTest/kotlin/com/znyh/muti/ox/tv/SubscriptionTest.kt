@@ -5,6 +5,9 @@ import com.znyh.muti.ox.tv.config.SubscriptionParser
 import com.znyh.muti.ox.tv.site.HttpSiteClient
 import com.znyh.muti.ox.tv.site.SiteHttpResponse
 import com.znyh.muti.ox.tv.site.SiteResponse
+import com.znyh.muti.ox.tv.subtitle.Subtitle
+import com.znyh.muti.ox.tv.subtitle.matchingSubtitleNames
+import com.znyh.muti.ox.tv.subtitle.preferredSubtitleIndex
 import kotlinx.coroutines.runBlocking
 import kotlin.io.encoding.Base64
 import kotlin.test.Test
@@ -14,6 +17,31 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class SubscriptionTest {
+    @Test
+    fun readsFongMiSubtitlesAndHonorsSelectionFlags() {
+        val request = SiteResponse.playback(
+            """{"url":"https://media.example/episode.mkv","subs":[
+                {"url":"english.vtt","format":"text/vtt","name":"English","lang":"en"},
+                {"url":"traditional.ass","lang":"zh-Hant"},
+                {"url":"simplified.ssa","lang":"zh-Hans","flag":2},
+                {"url":"english.vtt","name":"duplicate"},null,{"name":"missing url"}]}""",
+        )
+        val subs = request.subtitles
+        assertEquals(3, subs.size)
+        assertEquals(Subtitle("english.vtt", "English", "en", "text/vtt"), subs.first())
+        assertEquals(2, preferredSubtitleIndex(subs, "zh-TW"))
+        assertEquals(1, preferredSubtitleIndex(subs.map { it.copy(flag = 0) }, "zh-TW"))
+        assertEquals(null, preferredSubtitleIndex(subs.map { it.copy(flag = 4) }, "en"))
+    }
+
+    @Test
+    fun matchesLocalSubtitlesBeforeFallingBackToOtherNeighbors() {
+        val names = listOf("other.vtt", "Demo.zh-Hans.ssa", "demo.SRT", "demo.en.ASS", "demo.txt")
+        assertEquals(listOf("demo.SRT", "demo.en.ASS", "Demo.zh-Hans.ssa"), matchingSubtitleNames("Demo.mkv", names))
+        assertEquals(names.filterNot { it.endsWith(".txt") }.sortedWith(String.CASE_INSENSITIVE_ORDER),
+            matchingSubtitleNames("unmatched.mkv", names))
+    }
+
     @Test
     fun resolvesPythonSourcesWithoutLoadingTheSpiderJar() {
         val subscription = SubscriptionParser.parse(
@@ -92,7 +120,9 @@ class SubscriptionTest {
                 assertTrue(post)
                 assertEquals(extension, values["extend"])
                 parameters = values
-                SiteHttpResponse(url, if ("play" in values) """{"url":"/stream/main.m3u8","parse":0}""" else """{"list":[]}""")
+                SiteHttpResponse(url, if ("play" in values) {
+                    """{"url":"/stream/main.m3u8","parse":0,"subs":[{"url":"captions/one.vtt"}]}"""
+                } else """{"list":[]}""")
             }
         }, { error("HTTP site was routed to XML") })
 
@@ -108,6 +138,7 @@ class SubscriptionTest {
         val playback = client.playback(site, "line", "opaque&+/1", emptyList())
         assertEquals(mapOf("play" to "opaque&+/1", "flag" to "line", "extend" to extension), parameters)
         assertEquals("https://example.org/stream/main.m3u8", playback.url)
+        assertEquals("https://example.org/captions/one.vtt", playback.subtitles.single().url)
         assertEquals(site.headers, playback.headers)
         assertEquals(1, fetches)
     }

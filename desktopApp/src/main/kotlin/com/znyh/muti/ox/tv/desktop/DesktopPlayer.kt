@@ -10,11 +10,13 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.DropdownMenu
@@ -35,6 +37,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -48,12 +51,25 @@ import com.znyh.muti.ox.tv.playback.PlaybackLoading
 import com.znyh.muti.ox.tv.playback.PlaybackProgress
 import com.znyh.muti.ox.tv.playback.PlaybackTracks
 import com.znyh.muti.ox.tv.search.Playback
+import com.znyh.muti.ox.tv.subtitle.SecondarySubtitle
+import com.znyh.muti.ox.tv.subtitle.SubtitleAdjustmentPanel
+import com.znyh.muti.ox.tv.subtitle.SubtitleAppearance
+import com.znyh.muti.ox.tv.subtitle.SubtitleOffsets
+import com.znyh.muti.ox.tv.subtitle.SubtitleTrackState
+import com.znyh.muti.ox.tv.subtitle.isSubtitleFile
+import com.znyh.muti.ox.tv.subtitle.preferredSubtitleIndex
 import com.znyh.muti.ox.tv.ui.OxGlyph
 import com.znyh.muti.ox.tv.ui.OxIcon
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.sample
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import org.openani.mediamp.ExperimentalMediampApi
 import org.openani.mediamp.MediaStatus
 import org.openani.mediamp.PlaybackEvent
@@ -66,6 +82,10 @@ import org.openani.mediamp.mpv.MpvMediampPlayer
 import org.openani.mediamp.mpv.MpvMediampPlayerFactory
 import org.openani.mediamp.mpv.compose.MpvMediampPlayerSurface
 import org.openani.mediamp.source.UriMediaData
+import java.awt.GraphicsEnvironment
+import java.io.File
+import java.net.URI
+import java.util.Locale
 
 @OptIn(ExperimentalMediampApi::class, ExperimentalMaterial3Api::class, FlowPreview::class)
 @Composable
@@ -81,11 +101,12 @@ internal fun DesktopPlayer(
     previousEpisode: () -> Unit,
     nextEpisode: () -> Unit,
     recordPlayback: (PlaybackProgress) -> Unit,
+    pickSubtitle: () -> String?,
 ) {
     val created by produceState<Result<MpvMediampPlayer>?>(null, playerLibraries) {
         val result = try {
             playerLibraries.await().getOrThrow()
-            Result.success(MpvMediampPlayerFactory().create(Unit, coroutineContext))
+            Result.success(MpvMediampPlayerFactory().create(Unit, coroutineContext) { it.option("sub-auto", "no") })
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
@@ -118,6 +139,16 @@ internal fun DesktopPlayer(
     val downloadRate = player.features[NetworkStats]?.downloadSpeedBytesPerSecond
         ?.collectAsState(initial = NetworkStats.UNKNOWN_SPEED)?.value
     val handle = player.impl as? MPVHandle
+    val scope = rememberCoroutineScope()
+    val mediaLock = remember(player) { Mutex() }
+    var subtitleLoading by remember(playback, request) { mutableStateOf(true) }
+    var subtitleError by remember(playback, request) { mutableStateOf<String?>(null) }
+    var showSubtitleAdjustment by remember(playback, request) { mutableStateOf(false) }
+    var appearance by remember(services) { mutableStateOf(services.subtitleAppearance()) }
+    var subtitleOffsets by remember(playback) { mutableStateOf(SubtitleOffsets()) }
+    var subtitleTracks by remember(playback) { mutableStateOf(SubtitleTrackState()) }
+    var linkSubtitleOffsets by remember(playback, request) { mutableStateOf(false) }
+    var subtitleTimingError by remember(playback, request) { mutableStateOf(false) }
     var seek by remember(playback, request) { mutableStateOf<Float?>(null) }
     var seeking by remember(playback, request) { mutableStateOf(false) }
 
@@ -136,6 +167,50 @@ internal fun DesktopPlayer(
             // mpv may still be fetching the seek target before it reports a cache stall.
             seeking = true
             player.seekTo(positionMillis)
+        }
+    }
+
+    fun updateSubtitleAppearance(next: SubtitleAppearance) {
+        val previous = appearance
+        if (next == previous) return
+        handle?.applySubtitleAppearance(next, previous)
+        services.saveSubtitleAppearance(next, previous)
+        appearance = next
+    }
+
+    fun updateSubtitleOffsets(next: SubtitleOffsets?) {
+        subtitleTimingError = next == null
+        if (next == null) return
+        handle?.applySubtitleOffsets(next)
+        subtitleOffsets = next
+    }
+
+    fun refreshSubtitleTracks(native: MPVHandle) {
+        subtitleTracks = if (subtitleTracks.secondary == SecondarySubtitle.Automatic) {
+            native.selectSecondarySubtitle(SecondarySubtitle.Automatic)
+        } else native.subtitleTrackState()
+        if (subtitleTracks.secondaryId == null) linkSubtitleOffsets = false
+    }
+
+    fun addLocalSubtitle() {
+        val native = handle ?: return
+        val media = activeMedia ?: return
+        val picked = pickSubtitle() ?: return
+        scope.launch {
+            mediaLock.withLock {
+                if (player.mediaData.value !== media) return@withLock
+                subtitleError = withContext(Dispatchers.IO) {
+                    val file = File(URI(picked))
+                    when {
+                        !isSubtitleFile(file.name) -> "请选择 SRT、ASS、SSA 或 WebVTT 字幕"
+                        !file.isFile || !file.canRead() -> "无法读取字幕文件"
+                        !native.command("sub-add", file.absolutePath, "cached", file.nameWithoutExtension) ->
+                            "无法加载字幕文件"
+                        else -> null
+                    }
+                }
+                refreshSubtitleTracks(native)
+            }
         }
     }
 
@@ -161,26 +236,48 @@ internal fun DesktopPlayer(
     DisposableEffect(player, playback, request) {
         onDispose { saveProgress() }
     }
+    LaunchedEffect(handle) {
+        handle?.applySubtitleAppearance(appearance)
+    }
     LaunchedEffect(player, playback, request) {
-        player.stopPlayback()
         try {
-            val uri = services.mediaUrl(playback.copy(request = request))
-            val media = UriMediaData(uri)
-            activeMedia = media
-            player.setMediaData(media, playWhenReady = true, startPositionMillis = startPosition)
-            if (handle != null) {
-                selectedTracks = PlaybackTracks(
-                    audioId = restoreTrack(handle, "audio", "aid", selectedTracks.audioId),
-                    videoId = restoreTrack(handle, "video", "vid", selectedTracks.videoId),
-                )
+            mediaLock.withLock {
+                player.stopPlayback()
+                val source = services.prepareMedia(playback.copy(request = request))
+                val media = UriMediaData(source.url)
+                activeMedia = media
+                handle?.setPropertyString("sid", "auto")
+                handle?.selectSecondarySubtitle(SecondarySubtitle.Off)
+                handle?.applySubtitleOffsets(subtitleOffsets)
+                player.setMediaData(media, playWhenReady = true, startPositionMillis = startPosition)
+                if (handle != null) {
+                    selectedTracks = PlaybackTracks(
+                        audioId = restoreTrack(handle, "audio", "aid", selectedTracks.audioId),
+                        videoId = restoreTrack(handle, "video", "vid", selectedTracks.videoId),
+                    )
+                }
+                loading = false
+                saveProgress()
+                if (handle != null && source.subtitles.isNotEmpty()) {
+                    val preferred = preferredSubtitleIndex(source.subtitles, Locale.getDefault().toLanguageTag())
+                    val failed = withContext(Dispatchers.IO) {
+                        source.subtitles.withIndex().count { (index, subtitle) ->
+                            ensureActive()
+                            val mode = if (index == preferred) "select" else "auto"
+                            !handle.command("sub-add", subtitle.url, mode, subtitle.name, subtitle.language)
+                        }
+                    }
+                    if (failed > 0) subtitleError = "有 ${failed} 条外挂字幕加载失败"
+                }
+                if (handle != null) refreshSubtitleTracks(handle)
             }
-            saveProgress()
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
             error = failure.message ?: "播放器加载失败"
         } finally {
             loading = false
+            subtitleLoading = false
         }
     }
 
@@ -214,11 +311,41 @@ internal fun DesktopPlayer(
             if (message != null) Text(message, color = Color.White, modifier = Modifier.padding(20.dp))
             else if (openingEpisode || loading || state.isLoadingOrBuffering || seeking && state.mediaStatus == MediaStatus.Ready) {
                 PlaybackLoading(downloadRate.takeUnless { openingEpisode })
-            } else if (videoHovered && (state.mediaStatus == MediaStatus.Ended || state.mediaStatus == MediaStatus.Ready)) {
+            } else if (!showSubtitleAdjustment && videoHovered &&
+                (state.mediaStatus == MediaStatus.Ended || state.mediaStatus == MediaStatus.Ready)) {
                 FilledTonalIconButton(::togglePlayback, Modifier.size(60.dp).semantics { contentDescription = playbackLabel },
                     colors = IconButtonDefaults.filledTonalIconButtonColors(containerColor = Color.Black.copy(alpha = 0.55f), contentColor = Color.White)) {
                     OxIcon(playbackGlyph, Modifier.size(28.dp))
                 }
+            }
+            if (showSubtitleAdjustment && handle != null) {
+                val fonts by produceState(emptyList<String>()) {
+                    value = withContext(Dispatchers.IO) {
+                        GraphicsEnvironment.getLocalGraphicsEnvironment().availableFontFamilyNames.toList()
+                    }
+                }
+                SubtitleAdjustmentPanel(
+                    appearance = appearance,
+                    fonts = fonts,
+                    tracks = subtitleTracks,
+                    offsets = subtitleOffsets,
+                    linked = linkSubtitleOffsets,
+                    timingError = subtitleTimingError,
+                    changeAppearance = ::updateSubtitleAppearance,
+                    changeSecondary = { selection ->
+                        subtitleTracks = handle.selectSecondarySubtitle(selection)
+                        if (subtitleTracks.secondaryId == null) linkSubtitleOffsets = false
+                    },
+                    changeOffset = { value, secondary ->
+                        updateSubtitleOffsets(subtitleOffsets.adjust(value, secondary,
+                            linkSubtitleOffsets && subtitleTracks.secondaryId != null))
+                    },
+                    changeLinked = { linkSubtitleOffsets = it },
+                    resetOffsets = { updateSubtitleOffsets(SubtitleOffsets()) },
+                    close = { showSubtitleAdjustment = false },
+                    modifier = Modifier.align(Alignment.CenterEnd).padding(12.dp)
+                        .widthIn(max = 410.dp).fillMaxWidth().fillMaxHeight(),
+                )
             }
         }
         Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
@@ -279,6 +406,31 @@ internal fun DesktopPlayer(
                             }
                         })
                     }
+                    if (handle != null && state.mediaStatus == MediaStatus.Ready && !loading) {
+                        PlayerMenu(if (subtitleLoading) "字幕加载中" else "字幕", enabled = !subtitleLoading, entries = {
+                            val current = handle.subtitleTrackState()
+                            val off = if (current.primaryId == null) "✓ 关闭主字幕" else "关闭主字幕"
+                            val turnOff: () -> Unit = {
+                                handle.setPropertyString("sid", "no")
+                                refreshSubtitleTracks(handle)
+                            }
+                            listOf("字幕调整" to {
+                                refreshSubtitleTracks(handle)
+                                showSubtitleAdjustment = true
+                            }, off to turnOff) +
+                                current.tracks.map { (id, title) ->
+                                    val select: () -> Unit = {
+                                        if (handle.getPropertyInt("secondary-sid") == id) {
+                                            handle.selectSecondarySubtitle(SecondarySubtitle.Off)
+                                        }
+                                        handle.setPropertyInt("sid", id)
+                                        refreshSubtitleTracks(handle)
+                                    }
+                                    (if (current.primaryId == id) "✓ $title" else title) to select
+                                } +
+                                listOf("添加外挂字幕…" to ::addLocalSubtitle)
+                        })
+                    }
                     if (playback.request.qualities.size > 1) PlayerMenu("清晰度", {
                         playback.request.qualities.mapIndexed { i, quality ->
                             quality.name.ifBlank { "线路 ${i + 1}" } to {
@@ -291,6 +443,7 @@ internal fun DesktopPlayer(
                     PlayerIcon(OxGlyph.Fullscreen, if (fullscreen) "退出全屏" else "全屏", toggleFullscreen)
                 }
             }
+            subtitleError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
         }
     }
 }
@@ -312,11 +465,11 @@ internal fun PendingDesktopPlayer(close: () -> Unit, error: String? = null) {
 }
 
 @Composable
-private fun PlayerMenu(label: String, entries: () -> List<Pair<String, () -> Unit>>) {
+private fun PlayerMenu(label: String, entries: () -> List<Pair<String, () -> Unit>>, enabled: Boolean = true) {
     var visible by remember { mutableStateOf(false) }
     var options by remember { mutableStateOf(emptyList<Pair<String, () -> Unit>>()) }
     Box {
-        TextButton({ options = entries(); visible = true }) { Text(label) }
+        TextButton({ options = entries(); visible = true }, enabled = enabled) { Text(label) }
         DropdownMenu(visible, { visible = false }) {
             if (options.isEmpty()) DropdownMenuItem({ Text("无可选项") }, {}, enabled = false)
             for ((name, select) in options) DropdownMenuItem({ Text(name) }, { visible = false; select() })
