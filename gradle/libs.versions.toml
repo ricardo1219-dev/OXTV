@@ -15,6 +15,7 @@ kotlinx-serialization = "1.13.0"
 ktor = "3.6.2"
 material3 = "1.12.0-alpha03"
 mediamp = "0.5.3"
+quickjs = "1.1.2"
 okhttp = "5.5.1"
 unidbg = "0.9.9"
 asm = "9.11.1"
@@ -44,6 +45,7 @@ asm-analysis = { module = "org.ow2.asm:asm-analysis", version.ref = "asm" }
 gson = { module = "com.google.code.gson:gson", version = "2.15.0" }
 json = { module = "org.json:json", version = "20260814" }
 jsoup = { module = "org.jsoup:jsoup", version = "1.24.1" }
+quickjs = { module = "io.github.dokar3:quickjs-kt-jvm", version.ref = "quickjs" }
 unidbg-android = { module = "com.github.zhkl0228:unidbg-android", version.ref = "unidbg" }
 unidbg-dynarmic = { module = "com.github.zhkl0228:unidbg-dynarmic", version.ref = "unidbg" }
 unidbg-unicorn2 = { module = "com.github.zhkl0228:unidbg-unicorn2", version.ref = "unidbg" }

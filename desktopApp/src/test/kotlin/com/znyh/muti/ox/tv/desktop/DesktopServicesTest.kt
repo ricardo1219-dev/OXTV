@@ -33,6 +33,117 @@ import kotlin.test.assertSame
 
 class DesktopServicesTest {
     @Test
+    fun loadsQuickJsModulesAndStreamsThroughTheSpiderProxy(): Unit = runBlocking {
+        val root = Files.createTempDirectory("oxtv-quickjs-test").toFile()
+        val settings = Preferences.userRoot().node("/oxtv-test/${UUID.randomUUID()}")
+        val upstream = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val base = "http://127.0.0.1:${upstream.address.port}"
+        upstream.createContext("/subscription.json") { exchange ->
+            exchange.use {
+                val text = """{"sites":[{"key":"js","type":3,"api":"./scripts/spider.js?sig=a%2Bb","ext":"$base",
+                    "header":{"X-Spider":"quickjs"}}]}"""
+                val bytes = text.encodeToByteArray()
+                it.sendResponseHeaders(200, bytes.size.toLong())
+                it.responseBody.write(bytes)
+            }
+        }
+        upstream.createContext("/scripts/") { exchange ->
+            exchange.use {
+                val name = it.requestURI.path.substringAfterLast('/')
+                val signed = name != "spider.js" || it.requestURI.rawQuery == "sig=a%2Bb"
+                if (!signed || it.requestHeaders.getFirst("X-Spider") != "quickjs" ||
+                    name !in setOf("spider.js", "helper.mjs", "dynamic.mjs")
+                ) return@use it.sendResponseHeaders(403, -1)
+                val bytes = root.resolve(name).readBytes()
+                it.sendResponseHeaders(200, bytes.size.toLong())
+                it.responseBody.write(bytes)
+            }
+        }
+        upstream.createContext("/search") { exchange ->
+            exchange.use {
+                val request = (base + it.requestURI).toHttpUrl()
+                val authorized = it.requestHeaders.getFirst("X-Spider") == "quickjs" &&
+                    request.queryParameter("wd") == "仙逆"
+                val data = """{"name":"视频"}""".encodeToByteArray()
+                it.sendResponseHeaders(if (authorized) 200 else 403, data.size.toLong())
+                it.responseBody.write(data)
+            }
+        }
+        upstream.createContext("/media") { exchange ->
+            exchange.use {
+                val range = it.requestHeaders.getFirst("Range")
+                val authorized = it.requestHeaders.getFirst("X-Spider") == "quickjs" && range == "bytes=1-2"
+                it.responseHeaders.set("Content-Type", "video/mp4")
+                it.responseHeaders.set("Content-Range", "bytes 1-2/4")
+                it.sendResponseHeaders(if (authorized) 206 else 403, 2)
+                it.responseBody.write(byteArrayOf(0xff.toByte(), 0x01))
+            }
+        }
+        upstream.start()
+        try {
+            root.resolve("spider.js").writeText("""
+                import {Spider, htmlQuery} from 'catvod';
+                import {title} from './helper.mjs';
+
+                export default class extends Spider {
+                    init(ext) { this.endpoint = ext; this.local.set('title', title); }
+                    homeContent() { return {class: [{id:'fixture', name: title}]}; }
+                    homeVideoContent() { return {list:[{vod_id:'7', vod_name:title}]}; }
+                    async searchContent(key, quick, page) {
+                        if (key === 'slow') while (true) {}
+                        const {suffix} = await import('./dynamic.mjs');
+                        const data = await this.net.json(this.endpoint + '/search', {params:{wd:key}});
+                        const html = htmlQuery('<b>影片</b>', {queries:{a:{selector:'b',fields:{text:{}}}}});
+                        return {list:[{vod_id:'7',vod_name:this.local.get('title') +
+                            suffix + data.name + html.a[0].text + page + quick}]};
+                    }
+                    detailContent(ids) { return {list:[{vod_id:ids[0],vod_name:title,
+                        vod_play_from:'line',vod_play_url:'正片${'$'}opaque'}]}; }
+                    playerContent(flag, id) { return {url:this.proxyUrl({id})}; }
+                    async proxy(params) {
+                        if (params.id !== 'opaque') return [404, 'text/plain', ''];
+                        const {code, contentType, stream, headers} = await this.net.stream(
+                            this.endpoint + '/media', {headers: {Range:params.range}});
+                        return [code, contentType, stream, headers];
+                    }
+                }
+            """.trimIndent())
+            root.resolve("helper.mjs").writeText("export const title = 'QuickJS';")
+            root.resolve("dynamic.mjs").writeText("export const suffix = '已加载';")
+            val config = root.resolve("subscription.json")
+            config.writeText("""{"sites":[{"key":"js","type":3,"api":"./spider.js","ext":"$base",
+                "header":{"X-Spider":"quickjs"}}]}""")
+            DesktopServices(root.resolve("cache"), settings).use { services ->
+                val session = services.import(ImportInput.File(config.toURI().toASCIIString()))
+                val site = session.subscription.sites.single()
+                assertEquals("QuickJS", session.client.home(site).items.single().name)
+                assertEquals("QuickJS已加载视频影片2true", session.client.search(site, "仙逆", true, 2).items.single().name)
+                val line = session.client.detail(site, "7").lines.single()
+                val media = session.client.playback(site, line.flag, line.episodes.single().id, emptyList())
+                val url = services.mediaUrl(Playback(media, site))
+                OkHttpClient().newCall(Request.Builder().url(url).header("Range", "bytes=1-2").build()).execute().use {
+                    assertEquals(206, it.code)
+                    assertEquals("bytes 1-2/4", it.header("Content-Range"))
+                    assertEquals(listOf(0xff.toByte(), 0x01.toByte()), it.body.bytes().toList())
+                }
+                assertFailsWith<TimeoutCancellationException> {
+                    withTimeout(500) { session.client.search(site, "slow", false, 1) }
+                }
+                assertEquals("QuickJS", session.client.home(site).items.single().name)
+
+                val remote = services.import(ImportInput.Url("$base/subscription.json"))
+                val remoteSite = remote.subscription.sites.single()
+                assertEquals("$base/scripts/spider.js?sig=a%2Bb", remoteSite.api)
+                assertEquals("QuickJS已加载视频影片3false", remote.client.search(remoteSite, "仙逆", false, 3).items.single().name)
+            }
+        } finally {
+            upstream.stop(0)
+            settings.removeNode()
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
     fun loadsPythonSubscriptionAndPlaysThroughItsSiteProxy(): Unit = runBlocking {
         val root = Files.createTempDirectory("oxtv-python-test").toFile()
         val settings = Preferences.userRoot().node("/oxtv-test/${UUID.randomUUID()}")

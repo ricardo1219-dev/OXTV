@@ -32,6 +32,7 @@ data class Site(
     val playUrl: String = "",
 ) {
     val isPython: Boolean get() = protocol == SiteProtocol.CATVOD && !api.startsWith("csp_") && api.isPythonSource()
+    val isQuickJs: Boolean get() = protocol == SiteProtocol.CATVOD && !api.startsWith("csp_") && api.isQuickJsSource()
 }
 
 data class HostHeaders(val hosts: List<String>, val headers: Map<String, String>)
@@ -65,7 +66,7 @@ object SubscriptionParser {
                 protocol != SiteProtocol.CATVOD ->
                     runCatching { resolveUrl(rawApi, baseUrl) }.getOrNull()?.takeIf(::isHttpUrl)
                 rawApi.startsWith("csp_") -> rawApi
-                rawApi.isPythonSource() ->
+                rawApi.isQuickJsSource() || rawApi.isPythonSource() ->
                     runCatching { resolveUrl(rawApi, baseUrl) }.getOrNull()?.takeIf {
                         isHttpUrl(it) || it.startsWith("file:") && baseUrl?.startsWith("file:") == true
                     }
@@ -138,6 +139,8 @@ internal fun jsonObject(text: String): JsonObject =
 internal fun JsonObject.text(key: String): String = (get(key) as? JsonPrimitive)?.contentOrNull.orEmpty()
 internal fun JsonObject.array(key: String): List<JsonElement> = get(key) as? JsonArray ?: emptyList()
 private fun String.isPythonSource(): Boolean = substringBefore('#').contains(".py", true)
+private fun String.isQuickJsSource(): Boolean =
+    substringBefore('#').substringBefore('?').let { it.endsWith(".js", true) || it.endsWith(".mjs", true) }
 private fun JsonObject.strings(key: String): List<String> = when (val value = get(key)) {
     is JsonArray -> value.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
     is JsonPrimitive -> listOfNotNull(value.contentOrNull)

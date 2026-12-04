@@ -2,6 +2,8 @@ package com.znyh.muti.ox.tv.desktop.python
 
 import com.znyh.muti.ox.tv.config.Site
 import com.znyh.muti.ox.tv.desktop.DesktopNetwork
+import com.znyh.muti.ox.tv.desktop.SpiderNetwork
+import com.znyh.muti.ox.tv.desktop.text
 import com.znyh.muti.ox.tv.spider.SpiderCall
 import com.znyh.muti.ox.tv.spider.SpiderRuntime
 import kotlinx.coroutines.Dispatchers
@@ -104,7 +106,7 @@ internal class DesktopPythonRuntime(
         } catch (error: IOException) {
             throw IllegalStateException("无法启动 Python。请安装 Python 3.9+，或用 OXTV_PYTHON 指定解释器。", error)
         }
-        Worker(process, PythonNetwork(network, site), options).also { workers[site.key] = it }
+        Worker(process, SpiderNetwork(network, site), options).also { workers[site.key] = it }
     }
 
     private fun installWorker(): File {
@@ -127,7 +129,7 @@ internal class DesktopPythonRuntime(
 
     private inner class Worker(
         private val process: Process,
-        val network: PythonNetwork,
+        val network: SpiderNetwork,
         private val options: JsonObject,
     ) {
         private val lock = ReentrantLock()

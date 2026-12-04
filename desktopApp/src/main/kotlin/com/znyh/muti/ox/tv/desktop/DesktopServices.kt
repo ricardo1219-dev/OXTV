@@ -5,6 +5,7 @@ import com.znyh.muti.ox.tv.config.Site
 import com.znyh.muti.ox.tv.config.Subscription
 import com.znyh.muti.ox.tv.config.SubscriptionParser
 import com.znyh.muti.ox.tv.desktop.python.DesktopPythonRuntime
+import com.znyh.muti.ox.tv.desktop.quickjs.DesktopQuickJsRuntime
 import com.znyh.muti.ox.tv.search.ImportInput
 import com.znyh.muti.ox.tv.search.Playback
 import com.znyh.muti.ox.tv.search.SearchSession
@@ -40,16 +41,23 @@ internal class DesktopServices(
         val relay = MediaRelay(network)
         val runtime = DesktopSpiderRuntime(root, network, relay.proxyEndpoint, relay::legacyProxyUrl)
         private val python = DesktopPythonRuntime(root.resolve("python"), network, relay::legacyProxyUrl)
+        private val quickJs = DesktopQuickJsRuntime(root.resolve("quickjs"), network, relay::legacyProxyUrl)
         val client = SpiderSourceClient(object : SpiderRuntime {
-            override suspend fun call(site: Site, operation: SpiderCall): String =
-                if (site.isPython) python.call(site, operation) else runtime.call(site, operation)
+            override suspend fun call(site: Site, operation: SpiderCall): String = when {
+                site.isQuickJs -> quickJs.call(site, operation)
+                site.isPython -> python.call(site, operation)
+                else -> runtime.call(site, operation)
+            }
         }, HttpSiteClient(::requestSite, CmsXml::parse))
 
         init {
             relay.proxy = { siteKey, parameters ->
                 subscription?.sites?.firstOrNull { it.key == siteKey }?.let { site ->
-                    if (!site.isPython) runtime.proxy(site, parameters)
-                    else if (parameters["do"] == "py") python.proxy(site, parameters) else null
+                    when {
+                        site.isQuickJs -> if (parameters["do"] == "js") quickJs.proxy(site, parameters) else null
+                        site.isPython -> if (parameters["do"] == "py") python.proxy(site, parameters) else null
+                        else -> runtime.proxy(site, parameters)
+                    }
                 }
             }
         }
@@ -83,9 +91,13 @@ internal class DesktopServices(
         override fun close() {
             relay.close()
             try {
-                python.close()
+                quickJs.close()
             } finally {
-                runtime.close()
+                try {
+                    python.close()
+                } finally {
+                    runtime.close()
+                }
             }
         }
     }
@@ -146,10 +158,15 @@ internal class DesktopServices(
         }
         val session = current
         val site = playback.site
-        val original = if (site?.isPython == true && playback.request.url.startsWith("proxy://")) {
+        val proxyAction = when {
+            site?.isQuickJs == true -> "js"
+            site?.isPython == true -> "py"
+            else -> null
+        }
+        val original = if (site != null && proxyAction != null && playback.request.url.startsWith("proxy://")) {
             val query = playback.request.url.removePrefix("proxy://").removePrefix("?")
             val address = session.relay.legacyProxyUrl(site.key).toHttpUrl().newBuilder().encodedQuery(query)
-                .setQueryParameter("do", "py").build()
+                .setQueryParameter("do", proxyAction).build()
             playback.request.copy(url = address.toString())
         } else playback.request
         require(original.url.toHttpUrlOrNull() != null) { "播放地址需要 HTTP(S) URL" }

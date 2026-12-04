@@ -1,8 +1,6 @@
-package com.znyh.muti.ox.tv.desktop.python
+package com.znyh.muti.ox.tv.desktop
 
 import com.znyh.muti.ox.tv.config.Site
-import com.znyh.muti.ox.tv.desktop.DesktopNetwork
-import com.znyh.muti.ox.tv.desktop.readLimited
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -34,7 +32,7 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
-internal class PythonNetwork(private val network: DesktopNetwork, private val site: Site) : AutoCloseable {
+internal class SpiderNetwork(private val network: DesktopNetwork, private val site: Site) : AutoCloseable {
     private val streams = ConcurrentHashMap<Int, Response>()
     private val streamIds = AtomicInteger()
     private val sessions = ConcurrentHashMap<Int, Site>()
@@ -44,9 +42,9 @@ internal class PythonNetwork(private val network: DesktopNetwork, private val si
     fun call(method: String, args: JsonArray, session: Int?): JsonElement = when (method) {
         "request", "stream" -> load(args[0].jsonPrimitive.content, args[1].jsonObject, method == "stream", session)
         "read" -> {
-            val stream = streams[args[0].jsonPrimitive.int] ?: error("Python 网络流已关闭")
+            val stream = streams[args[0].jsonPrimitive.int] ?: error("蜘蛛网络流已关闭")
             val size = args[1].jsonPrimitive.int
-            require(size in 1..1024 * 1024) { "无效的 Python 网络流读取大小" }
+            require(size in 1..1024 * 1024) { "无效的蜘蛛网络流读取大小" }
             val bytes = stream.body.byteStream().readNBytes(size)
             if (bytes.isEmpty()) JsonNull else JsonPrimitive(encode(bytes))
         }
@@ -58,10 +56,10 @@ internal class PythonNetwork(private val network: DesktopNetwork, private val si
         "setCookie" -> JsonPrimitive(network.setCookie(siteFor(session), args[0].jsonPrimitive.content, args[1].jsonPrimitive.content))
         "session" -> {
             val id = sessionIds.incrementAndGet()
-            sessions[id] = site.copy(key = "python-session:${UUID.randomUUID()}")
+            sessions[id] = site.copy(key = "spider-session:${UUID.randomUUID()}")
             if (closed) {
                 sessions.remove(id)?.let(network::forgetCookies)
-                error("Python 网络会话已关闭")
+                error("蜘蛛网络会话已关闭")
             }
             JsonPrimitive(id)
         }
@@ -69,22 +67,22 @@ internal class PythonNetwork(private val network: DesktopNetwork, private val si
             if (session != null) sessions.remove(session)?.let(network::forgetCookies)
             JsonNull
         }
-        else -> error("不支持的 Python 网络操作")
+        else -> error("不支持的蜘蛛网络操作")
     }
 
     fun takeStream(id: Int): InputStream {
-        val response = requireNotNull(streams.remove(id)) { "Python 网络流已关闭" }
+        val response = requireNotNull(streams.remove(id)) { "蜘蛛网络流已关闭" }
         return object : FilterInputStream(response.body.byteStream()) {
             override fun close() = response.close()
         }
     }
 
     private fun siteFor(session: Int?): Site =
-        if (session == null) site else requireNotNull(sessions[session]) { "Python 网络会话已关闭" }
+        if (session == null) site else requireNotNull(sessions[session]) { "蜘蛛网络会话已关闭" }
 
     private fun load(url: String, options: JsonObject, streaming: Boolean, session: Int?): JsonObject {
         val buffer = options["buffer"]?.jsonPrimitive?.int ?: 0
-        require(buffer in 0..3) { "Python net 的 buffer 需要是 0 至 3" }
+        require(buffer in 0..3) { "蜘蛛网络请求的 buffer 需要是 0 至 3" }
         val request = request(url, options)
         val response = try {
             network.execute(
@@ -96,12 +94,12 @@ internal class PythonNetwork(private val network: DesktopNetwork, private val si
                 cookiesEnabled = session != null || options["cookie"]?.jsonPrimitive?.booleanOrNull == true,
             )
         } catch (_: IOException) {
-            if (streaming) throw IOException("Python 网络流请求失败")
+            if (streaming) throw IOException("蜘蛛网络流请求失败")
             return buildJsonObject {
                 put("code", 0)
                 put("headers", JsonObject(emptyMap()))
                 put("content", "")
-                put("error", "Python 网络请求失败")
+                put("error", "蜘蛛网络请求失败")
             }
         }
         val metadata = buildJsonObject {
@@ -119,7 +117,7 @@ internal class PythonNetwork(private val network: DesktopNetwork, private val si
             streams[id] = response
             if (closed) {
                 streams.remove(id)?.close()
-                error("Python 网络会话已关闭")
+                error("蜘蛛网络会话已关闭")
             }
             return JsonObject(metadata + ("stream" to JsonPrimitive(id)))
         }
@@ -147,15 +145,15 @@ internal class PythonNetwork(private val network: DesktopNetwork, private val si
         val method = options.text("method").ifBlank { "GET" }.uppercase(Locale.ROOT).let {
             if (it == "HEADER") "HEAD" else it
         }
-        require(method in setOf("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")) { "不支持的 Python HTTP 方法" }
+        require(method in setOf("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")) { "不支持的蜘蛛 HTTP 方法" }
         val data = options["data"]?.takeUnless { it is JsonNull }
         val raw = options["body"]?.takeUnless { it is JsonNull }
-        require(data == null || raw == null) { "Python HTTP 请求不能同时提供 body 和 data" }
+        require(data == null || raw == null) { "蜘蛛 HTTP 请求不能同时提供 body 和 data" }
         val body = when {
             raw != null -> {
                 val contentType = headers.entries.firstOrNull { it.key.equals("Content-Type", true) }
                     ?.value?.jsonPrimitive?.contentOrNull?.toMediaTypeOrNull()
-                requireNotNull(contentType) { "Python HTTP 原始请求体需要 Content-Type" }
+                requireNotNull(contentType) { "蜘蛛 HTTP 原始请求体需要 Content-Type" }
                 when (raw) {
                     is JsonArray -> raw.map { it.jsonPrimitive.int.also { value -> require(value in 0..255) }.toByte() }
                         .toByteArray().toRequestBody(contentType)
@@ -179,13 +177,17 @@ internal class PythonNetwork(private val network: DesktopNetwork, private val si
         "form-data" -> MultipartBody.Builder().setType(MultipartBody.FORM).apply {
             data.jsonObject.forEach { (name, value) -> addFormDataPart(name, value.jsonPrimitive.content) }
         }.build()
-        else -> error("不支持的 Python HTTP postType")
+        else -> error("不支持的蜘蛛 HTTP postType")
     }
 
     override fun close() {
         closed = true
-        streams.keys.forEach { streams.remove(it)?.close() }
+        closeStreams()
         sessions.keys.forEach { sessions.remove(it)?.let(network::forgetCookies) }
+    }
+
+    fun closeStreams() {
+        streams.keys.forEach { id -> streams.remove(id)?.let { runCatching(it::close) } }
     }
 
     private fun encode(bytes: ByteArray): String = Base64.getEncoder().encodeToString(bytes)

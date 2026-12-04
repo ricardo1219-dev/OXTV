@@ -105,7 +105,7 @@ OXTV/
 ### 关键职责
 
 - **蜘蛛执行与交互。** Desktop 在应用 JVM 内加载 JAR，DEX 先转换。Android 用 ART 执行 DEX。共享层按 FongMi 的协议组织调用、解析结果和分发交互。A07 的网盘配置流程由蜘蛛包提供，客户端负责网页、弹窗与输入回调。
-- **扩展运行时。** `shared/runtime` 管理模块状态和生命周期。Python、QuickJS、Node.js 的解释器与原生库由各端接入。Node.js 的站点蜘蛛与订阅配置走各自的共享入口，共用同一平台 Node.js 模块。
+- **扩展运行时。** `shared/runtime` 管理模块状态和生命周期。Python、QuickJS、Node.js 的解释器与原生库由各端接入。QuickJS 在共用的蜘蛛调用协议上执行 FongMi 的 ES 模块和 `catvod` SDK。Node.js 的站点蜘蛛与订阅配置走各自的共享入口，共用同一平台 Node.js 模块。
 - **网络、Web 和存储。** 请求策略、网页规则、文件读写和数据迁移放在 `commonMain`。平台提供 HTTP 引擎、浏览器、应用目录和系统凭据存储。共享层负责决定请求规则。Desktop 的订阅、CMS、扩展 HTTP、CatVod、解析服务和媒体中继使用同一套 OkHttp 请求适配。
 - **站点协议。** `SpiderSourceClient` 按协议分流。CMS 和扩展 HTTP 的请求参数、JSON 响应、封面补齐和播放地址处理位于 `commonMain`。Desktop 使用 `jvmMain` 的 JAXP 解码 CMS XML，Android 接入时提供平台 XML 解码和 HTTP 请求。
 - **播放。** Desktop 首选 MediaMP + libmpv，Android 首选 Media3 ExoPlayer，每端使用一个播放引擎。共享层负责播放状态、控制条、续播、连播和切源。Desktop 选型需在打包应用中验证带 Cookie 的 HLS、蜘蛛 `/chunk`、MKV 和字幕。
@@ -130,7 +130,7 @@ Desktop 入口先创建 Compose 窗口，然后在后台读取启动设置和播
 
 共享播放请求保留 FongMi 的 `format`。Desktop 的 `MediaRelay` 使用同一套 OkHttp 会话处理中继鉴权和 Range。`DashManifest` 将 MPD 的资源路径改写到带令牌的回环地址，分段模板仍由 libmpv 展开。
 
-Desktop 在 `type: 3` 入口按 API 类型把 Python 源交给 `DesktopPythonRuntime`。每个使用中的站点保留一个 CPython 进程，进程通过标准输入输出交换消息。`PythonNetwork` 用现有的 Desktop 网络会话执行脚本请求，播放代理复用 `MediaRelay`。订阅切换会释放进程，站点的持久数据跨启动保留。Android 接入时继续使用同一 `SpiderRuntime` 接口。
+Desktop 在 `type: 3` 入口按 API 类型分流。Python 站点各用一个 CPython 进程，通过标准输入输出交换消息。QuickJS 站点各用一个 QuickJS 上下文，通过模块加载器解析站点脚本、相对依赖和应用内的 `catvod` SDK。Python 与 QuickJS 通过 `SpiderNetwork` 复用 Desktop OkHttp 会话，通过 `MediaRelay` 处理站点代理。订阅切换会释放运行时，站点的持久数据跨启动保留。Android 接入时继续使用同一 `SpiderRuntime` 接口。
 
 Apple Silicon 打包时，Gradle 的 `prepareMacPython` 获取并校验固定版本的 CPython 归档，在生成 JVM 运行时后复制到应用包的 `Contents/runtime/Contents/Home/oxtv-python/`。打包版从该目录启动解释器。开发启动继续支持本机 Python 和 `OXTV_PYTHON`。
 
@@ -198,9 +198,11 @@ OXTV/
 │       │   │       ├── DesktopBrowser.kt
 │       │   │       ├── ConfigBrowserSurface.kt
 │       │   │       ├── DesktopSpiderRuntime.kt
-│       │   │       ├── python/
-│       │   │       │   ├── DesktopPythonRuntime.kt
-│       │   │       │   └── PythonNetwork.kt
+│       │   │       ├── SpiderNetwork.kt
+│       │   │       ├── python/DesktopPythonRuntime.kt
+│       │   │       ├── quickjs/
+│       │   │       │   ├── DesktopQuickJsRuntime.kt
+│       │   │       │   └── QuickJsHost.kt
 │       │   │       ├── DesktopNativeBridge.kt
 │       │   │       ├── DesktopGoProxy.kt
 │       │   │       ├── DexConstructors.kt
@@ -222,12 +224,19 @@ OXTV/
 │       ├── main/java/
 │       │   ├── android/content/SharedPreferences.java
 │       │   └── com/github/unidbg/linux/android/dvm/jni/GuestFileAccess.java
+│       ├── main/java/com/znyh/muti/ox/tv/desktop/quickjs/
+│       │   ├── Crypto.java
+│       │   └── HtmlQuery.java
 │       ├── main/resources/
 │       │   ├── compat/native-bridge.jar
-│       │   └── python/
-│       │       ├── worker.py
-│       │       ├── base/spider.py
-│       │       ├── runtime/loader.py
+│       │   ├── python/
+│       │   │   ├── worker.py
+│       │   │   ├── base/spider.py
+│       │   │   ├── runtime/loader.py
+│       │   │   └── LICENSE、README.md
+│       │   └── quickjs/
+│       │       ├── js/lib/      FongMi SDK 和 Desktop 宿主模块
+│       │       ├── js/vendor/   蜘蛛可导入的 JS 工具
 │       │       └── LICENSE、README.md
 │       └── test/kotlin/
 │           ├── DesktopServicesTest.kt
