@@ -225,8 +225,12 @@ compose.desktop {
             modules("jcef", "jdk.httpserver", "java.net.http", "java.logging", "java.management", "java.sql",
                 "java.xml", "jdk.zipfs", "jdk.unsupported")
             targetFormats(TargetFormat.Dmg, TargetFormat.Msi, TargetFormat.Deb)
-            packageName = "com.znyh.muti.ox.tv"
+            packageName = "OXTV"
             packageVersion = "1.0.0"
+            macOS {
+                bundleID = "com.znyh.muti.ox.tv"
+                iconFile.set(project.file("src/main/packaging/macos/OXTV.icns"))
+            }
         }
     }
 }

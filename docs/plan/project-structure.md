@@ -218,6 +218,7 @@ OXTV/
 │   │       ├── macos-edr.patch    MediaMP macOS 渲染器接入补丁
 │   │       └── macos_edr.h        AppKit、Metal 与 IOSurface 显示桥
 │   └── src/
+│       ├── main/packaging/macos/OXTV.icns
 │       ├── main/kotlin/
 │       │   ├── com/znyh/muti/ox/tv/
 │       │   │   ├── main.kt
