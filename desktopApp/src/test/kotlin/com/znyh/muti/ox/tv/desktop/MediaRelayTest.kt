@@ -5,14 +5,113 @@ import com.znyh.muti.ox.tv.site.MediaRequest
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.xml.sax.SAXParseException
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 class MediaRelayTest {
+    @Test
+    fun relaysDashTemplatesAndRangesWithSameOriginCredentials() {
+        val upstream = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val origin = "http://127.0.0.1:${upstream.address.port}"
+        val external = "http://localhost:${upstream.address.port}"
+        val manifest = """
+            <?xml version="1.0"?>
+            <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static">
+              <BaseURL>assets/</BaseURL>
+              <Period><AdaptationSet><Representation id="hd">
+                <SegmentTemplate initialization="init.mp4"
+                    media="/cdn/${'$'}RepresentationID${'$'}/${'$'}Number%05d${'$'}.m4s?sig=a%2Bb&amp;x=2"/>
+                <SegmentList><SegmentURL media="$external/public.m4s"/></SegmentList>
+              </Representation></AdaptationSet></Period>
+            </MPD>
+        """.trimIndent()
+        upstream.createContext("/") { exchange ->
+            exchange.use {
+                val path = it.requestURI.path
+                val auth = it.requestHeaders.getFirst("Authorization")
+                val cookie = it.requestHeaders.getFirst("Cookie").orEmpty()
+                val range = it.requestHeaders.getFirst("Range")
+                val valid = when (path) {
+                    "/redirect", "/vod/index" -> auth == "Bearer fixture"
+                    "/vod/assets/init.mp4" -> auth == "Bearer fixture" && "stream=continued" in cookie
+                    "/cdn/hd/00002.m4s" -> auth == "Bearer fixture" && range == "bytes=1-2" &&
+                        it.requestHeaders.getFirst("If-Range") == "\"fixture\"" && it.requestURI.rawQuery == "sig=a%2Bb&x=2"
+                    "/public.m4s" -> auth == null && "stream=" !in cookie
+                    else -> false
+                }
+                if (!valid) return@use it.sendResponseHeaders(403, -1)
+                if (path == "/redirect") {
+                    it.responseHeaders.set("Location", "/vod/index")
+                    return@use it.sendResponseHeaders(302, -1)
+                }
+                val bytes = if (path == "/vod/index") {
+                    it.responseHeaders.set("Content-Type", "application/octet-stream")
+                    it.responseHeaders.set("Set-Cookie", "stream=continued; Path=/")
+                    manifest.encodeToByteArray()
+                } else {
+                    it.responseHeaders.set("Content-Type", "video/mp4")
+                    "12".encodeToByteArray()
+                }
+                val ranged = range != null
+                if (ranged) {
+                    val contentRange = if (path == "/vod/index") "bytes 0-${bytes.size - 1}/${bytes.size}" else "bytes 1-2/4"
+                    it.responseHeaders.set("Content-Range", contentRange)
+                }
+                it.sendResponseHeaders(if (ranged) 206 else 200, bytes.size.toLong())
+                it.responseBody.write(bytes)
+            }
+        }
+        upstream.start()
+        try {
+            val client = OkHttpClient()
+            MediaRelay(DesktopNetwork()).use { relay ->
+                val hinted = relay.open(MediaRequest("$origin/redirect", format = "application/dash+xml"), null)
+                assertTrue(hinted.endsWith(".mpd"))
+                val local = relay.open(MediaRequest("$origin/redirect", mapOf("Authorization" to "Bearer fixture")), null)
+                val updated = client.newCall(Request.Builder().url(local).header("Range", "bytes=0-").build()).execute().use {
+                    assertEquals(200, it.code)
+                    assertEquals("application/dash+xml", it.header("Content-Type"))
+                    it.body.string()
+                }
+                assertFalse(updated.contains("Bearer fixture"))
+                val base = checkNotNull(Regex("<BaseURL>([^<]+)").find(updated)).groupValues[1].toHttpUrl()
+                val init = checkNotNull(base.resolve("init.mp4"))
+                client.newCall(Request.Builder().url(init).build()).execute().use { assertEquals(200, it.code) }
+
+                val media = checkNotNull(Regex("media=\"([^\"]+/cdn/[^\"]+)\"").find(updated)).groupValues[1]
+                    .replace("&amp;", "&").replace("${'$'}RepresentationID${'$'}", "hd")
+                    .replace("${'$'}Number%05d${'$'}", "00002")
+                client.newCall(Request.Builder().url(media).header("Range", "bytes=1-2")
+                    .header("If-Range", "\"fixture\"").build()).execute().use {
+                    assertEquals(206, it.code)
+                    assertEquals("bytes 1-2/4", it.header("Content-Range"))
+                    assertEquals("12", it.body.string())
+                }
+                val public = checkNotNull(Regex("media=\"([^\"]+/public.m4s)\"").find(updated)).groupValues[1]
+                client.newCall(Request.Builder().url(public).build()).execute().use { assertEquals(200, it.code) }
+            }
+        } finally {
+            upstream.stop(0)
+        }
+    }
+
+    @Test
+    fun rejectsDoctypesInDashManifests() {
+        val upstream = "https://example.org/manifest.mpd".toHttpUrl()
+        assertFailsWith<SAXParseException> {
+            DashManifest.rewrite("""<!DOCTYPE MPD [<!ENTITY secret "value">]><MPD>&secret;</MPD>"""
+                .encodeToByteArray(), upstream, { it.toString() })
+        }
+    }
+
     @Test
     fun streamingRangeDoesNotExpireAfterResponseHeaders() {
         val releaseRest = CountDownLatch(1)

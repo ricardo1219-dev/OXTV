@@ -4,6 +4,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import com.znyh.muti.ox.tv.config.Site
 import com.znyh.muti.ox.tv.config.Subscription
 import com.znyh.muti.ox.tv.config.SubscriptionParser
+import com.znyh.muti.ox.tv.desktop.python.DesktopPythonRuntime
 import com.znyh.muti.ox.tv.search.ImportInput
 import com.znyh.muti.ox.tv.search.Playback
 import com.znyh.muti.ox.tv.search.SearchSession
@@ -11,6 +12,8 @@ import com.znyh.muti.ox.tv.search.SearchSettings
 import com.znyh.muti.ox.tv.site.CmsXml
 import com.znyh.muti.ox.tv.site.HttpSiteClient
 import com.znyh.muti.ox.tv.site.SiteHttpResponse
+import com.znyh.muti.ox.tv.spider.SpiderCall
+import com.znyh.muti.ox.tv.spider.SpiderRuntime
 import com.znyh.muti.ox.tv.spider.SpiderSourceClient
 import com.znyh.muti.ox.tv.web.PlaybackResolver
 import com.znyh.muti.ox.tv.web.WebDocument
@@ -18,6 +21,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import okhttp3.FormBody
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
 import java.io.File
@@ -35,11 +39,18 @@ internal class DesktopServices(
         val network = DesktopNetwork(subscription)
         val relay = MediaRelay(network)
         val runtime = DesktopSpiderRuntime(root, network, relay.proxyEndpoint, relay::legacyProxyUrl)
-        val client = SpiderSourceClient(runtime, HttpSiteClient(::requestSite, CmsXml::parse))
+        private val python = DesktopPythonRuntime(root.resolve("python"), network, relay::legacyProxyUrl)
+        val client = SpiderSourceClient(object : SpiderRuntime {
+            override suspend fun call(site: Site, operation: SpiderCall): String =
+                if (site.isPython) python.call(site, operation) else runtime.call(site, operation)
+        }, HttpSiteClient(::requestSite, CmsXml::parse))
 
         init {
             relay.proxy = { siteKey, parameters ->
-                subscription?.sites?.firstOrNull { it.key == siteKey }?.let { runtime.proxy(it, parameters) }
+                subscription?.sites?.firstOrNull { it.key == siteKey }?.let { site ->
+                    if (!site.isPython) runtime.proxy(site, parameters)
+                    else if (parameters["do"] == "py") python.proxy(site, parameters) else null
+                }
             }
         }
 
@@ -71,7 +82,11 @@ internal class DesktopServices(
 
         override fun close() {
             relay.close()
-            runtime.close()
+            try {
+                python.close()
+            } finally {
+                runtime.close()
+            }
         }
     }
 
@@ -129,28 +144,32 @@ internal class DesktopServices(
             require(file.isFile && file.canRead()) { "无法读取媒体文件" }
             return file.absolutePath
         }
-        require(playback.request.url.toHttpUrlOrNull() != null) { "播放地址需要 HTTP(S) URL" }
         val session = current
+        val site = playback.site
+        val original = if (site?.isPython == true && playback.request.url.startsWith("proxy://")) {
+            val query = playback.request.url.removePrefix("proxy://").removePrefix("?")
+            val address = session.relay.legacyProxyUrl(site.key).toHttpUrl().newBuilder().encodedQuery(query)
+                .setQueryParameter("do", "py").build()
+            playback.request.copy(url = address.toString())
+        } else playback.request
+        require(original.url.toHttpUrlOrNull() != null) { "播放地址需要 HTTP(S) URL" }
         val resolver = PlaybackResolver { url, headers, useSite ->
             runInterruptible(Dispatchers.IO) {
                 val request = Request.Builder().url(url).apply { headers.forEach { (key, value) -> header(key, value) } }.build()
                 session.network.execute(request, playback.site.takeIf { useSite }).use {
                     check(it.isSuccessful) { "解析服务返回 HTTP ${it.code} " }
                     val contentType = it.header("Content-Type").orEmpty()
-                    val text = if (contentType.startsWith("video/") || contentType.startsWith("audio/")) ""
+                    val text = if (contentType.startsWith("video/") || contentType.startsWith("audio/") ||
+                        contentType.contains("dash+xml", true) || contentType.contains("mpegurl", true)) ""
                         else checkNotNull(it.body).byteStream().readLimited(2 * 1024 * 1024).decodeToString()
                     WebDocument(it.request.url.toString(), contentType, text)
                 }
             }
         }
-        val request = resolver.resolve(playback.request, session.subscription?.parsers.orEmpty())
+        val request = resolver.resolve(original, session.subscription?.parsers.orEmpty())
         val target = checkNotNull(request.url.toHttpUrlOrNull()) { "解析结果需要 HTTP(S) URL" }
         val getFromSite = playback.site?.takeIf {
-            playback.request.url.toHttpUrlOrNull()?.sameOrigin(target) == true
-        }
-        // libmpv resolves MPEG-DASH segment templates relative to the original MPD.
-        if (playback.site == null && request.headers.isEmpty() && target.encodedPath.endsWith(".mpd", true)) {
-            return request.url
+            original.url.toHttpUrlOrNull()?.sameOrigin(target) == true
         }
         return session.relay.open(request, getFromSite)
     }

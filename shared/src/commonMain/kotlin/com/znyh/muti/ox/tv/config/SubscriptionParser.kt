@@ -30,7 +30,9 @@ data class Site(
     val protocol: SiteProtocol = SiteProtocol.CATVOD,
     val categories: List<String> = emptyList(),
     val playUrl: String = "",
-)
+) {
+    val isPython: Boolean get() = protocol == SiteProtocol.CATVOD && !api.startsWith("csp_") && api.isPythonSource()
+}
 
 data class HostHeaders(val hosts: List<String>, val headers: Map<String, String>)
 
@@ -59,10 +61,15 @@ object SubscriptionParser {
             val protocol = SiteProtocol.entries.firstOrNull { it.type == type } ?: return@mapNotNull null
             val rawApi = value.text("api").trim()
             if (key.isBlank() || rawApi.isBlank()) return@mapNotNull null
-            val api = if (protocol == SiteProtocol.CATVOD) {
-                rawApi.takeIf { it.startsWith("csp_") }
-            } else {
-                runCatching { resolveUrl(rawApi, baseUrl) }.getOrNull()?.takeIf(::isHttpUrl)
+            val api = when {
+                protocol != SiteProtocol.CATVOD ->
+                    runCatching { resolveUrl(rawApi, baseUrl) }.getOrNull()?.takeIf(::isHttpUrl)
+                rawApi.startsWith("csp_") -> rawApi
+                rawApi.isPythonSource() ->
+                    runCatching { resolveUrl(rawApi, baseUrl) }.getOrNull()?.takeIf {
+                        isHttpUrl(it) || it.startsWith("file:") && baseUrl?.startsWith("file:") == true
+                    }
+                else -> null
             } ?: return@mapNotNull null
             val jar = value.text("jar").ifBlank { globalArchive }
             val extension = when (val raw = value["ext"]) {
@@ -76,7 +83,8 @@ object SubscriptionParser {
             }
             Site(
                 key, value.text("name").ifBlank { key }, api,
-                jar.takeIf { protocol == SiteProtocol.CATVOD && it.isNotBlank() }?.let { archive(it, baseUrl) },
+                jar.takeIf { protocol == SiteProtocol.CATVOD && api.startsWith("csp_") && it.isNotBlank() }
+                    ?.let { archive(it, baseUrl) },
                 extension, value["header"].headerMap(), value.flag("searchable"),
                 value.flag("quickSearch"), value.text("lang"),
                 protocol, value.strings("categories"), value.text("playUrl").trim(),
@@ -129,6 +137,7 @@ internal fun jsonObject(text: String): JsonObject =
 
 internal fun JsonObject.text(key: String): String = (get(key) as? JsonPrimitive)?.contentOrNull.orEmpty()
 internal fun JsonObject.array(key: String): List<JsonElement> = get(key) as? JsonArray ?: emptyList()
+private fun String.isPythonSource(): Boolean = substringBefore('#').contains(".py", true)
 private fun JsonObject.strings(key: String): List<String> = when (val value = get(key)) {
     is JsonArray -> value.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
     is JsonPrimitive -> listOfNotNull(value.contentOrNull)

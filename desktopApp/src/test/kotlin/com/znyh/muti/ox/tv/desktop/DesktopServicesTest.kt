@@ -6,10 +6,15 @@ import com.znyh.muti.ox.tv.playback.PlaybackHistoryKey
 import com.znyh.muti.ox.tv.playback.PlaybackProgress
 import com.znyh.muti.ox.tv.playback.PlaybackTracks
 import com.znyh.muti.ox.tv.search.ImportInput
+import com.znyh.muti.ox.tv.search.Playback
 import com.znyh.muti.ox.tv.search.SearchSettings
 import com.znyh.muti.ox.tv.site.CmsXml
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.xml.sax.SAXParseException
 import java.awt.image.BufferedImage
 import java.io.ByteArrayOutputStream
@@ -27,6 +32,69 @@ import kotlin.test.assertFalse
 import kotlin.test.assertSame
 
 class DesktopServicesTest {
+    @Test
+    fun loadsPythonSubscriptionAndPlaysThroughItsSiteProxy(): Unit = runBlocking {
+        val root = Files.createTempDirectory("oxtv-python-test").toFile()
+        val settings = Preferences.userRoot().node("/oxtv-test/${UUID.randomUUID()}")
+        try {
+            val source = root.resolve("spider.py")
+            source.writeText("""
+                from base.spider import Spider as Base
+                from time import sleep
+
+                class Spider(Base):
+                    def getDependence(self):
+                        return ["helper"]
+
+                    def init(self, extend):
+                        print("fixture stdout")
+                        self.label = self.loadModule("helper").LABEL + extend
+                        self.count = 0
+
+                    def searchContent(self, key, quick, pg="1"):
+                        if key == "slow":
+                            sleep(30)
+                        self.count += 1
+                        return {"list": [{"vod_id": "id", "vod_name": f"{self.label}:{key}:{pg}:{self.count}"}]}
+
+                    def detailContent(self, ids):
+                        return {"list": [{"vod_id": ids[0], "vod_name": self.label,
+                            "vod_play_from": "line", "vod_play_url": "正片${'$'}opaque"}]}
+
+                    def playerContent(self, flag, id, flags):
+                        return {"url": self.proxyUrl({"id": id})}
+
+                    def proxy(self, params):
+                        return [206, "video/mp4", b"12", {"Content-Range": "bytes 1-2/4"}] if params["range"] == "bytes=1-2" and params["id"] == "opaque" else [400, "text/plain", ""]
+            """.trimIndent())
+            root.resolve("helper.py").writeText("LABEL = 'Python'")
+            val subscription = root.resolve("subscription.json")
+            subscription.writeText("""{"sites":[{"key":"py","type":3,"api":"./spider.py","ext":"!","name":"Python"}]}""")
+            DesktopServices(root.resolve("cache"), settings).use { services ->
+                val session = services.import(ImportInput.File(subscription.toURI().toASCIIString()))
+                val site = session.subscription.sites.single()
+                assertEquals("Python!:影片:1:1", session.client.search(site, "影片", false, 1).items.single().name)
+                assertEquals("Python!:影片:2:2", session.client.search(site, "影片", false, 2).items.single().name)
+                assertFailsWith<TimeoutCancellationException> {
+                    withTimeout(600) { session.client.search(site, "slow", false, 1) }
+                }
+                assertEquals("Python!:影片:1:1", session.client.search(site, "影片", false, 1).items.single().name)
+                val title = session.client.detail(site, "id")
+                val line = title.lines.single()
+                val media = session.client.playback(site, line.flag, line.episodes.single().id, emptyList())
+                val url = services.mediaUrl(Playback(media, site))
+                OkHttpClient().newCall(Request.Builder().url(url).header("Range", "bytes=1-2").build()).execute().use {
+                    assertEquals(206, it.code)
+                    assertEquals("bytes 1-2/4", it.header("Content-Range"))
+                    assertEquals("12", it.body.string())
+                }
+            }
+        } finally {
+            settings.removeNode()
+            root.deleteRecursively()
+        }
+    }
+
     @Test
     fun loadsSearchesAndResolvesCmsXmlEpisodes(): Unit = runBlocking {
         val root = Files.createTempDirectory("oxtv-cms-xml-test").toFile()

@@ -15,6 +15,22 @@ import kotlin.test.assertTrue
 
 class SubscriptionTest {
     @Test
+    fun resolvesPythonSourcesWithoutLoadingTheSpiderJar() {
+        val subscription = SubscriptionParser.parse(
+            """{"spider":"file:///unrelated.jar","sites":[
+                {"key":"py","type":3,"api":"./crawl.py?sig=a%2Bb","ext":{"region":"SG"}},
+                {"key":"invalid","type":3,"api":"file:///crawl.py"}
+            ]}""",
+            "https://example.org/subscriptions/config.json",
+        )
+        val site = subscription.sites.single()
+        assertTrue(site.isPython)
+        assertEquals("https://example.org/subscriptions/crawl.py?sig=a%2Bb", site.api)
+        assertEquals("""{"region":"SG"}""", site.extension)
+        assertEquals(null, site.jar)
+    }
+
+    @Test
     fun loadsCmsJsonAndLegacySitesWithoutUsingTheSpiderJar(): Unit = runBlocking {
         val subscription = SubscriptionParser.parse(
             """{"spider":"file:///unrelated.jar","flags":["parse-me"],"sites":[
@@ -153,8 +169,9 @@ class SubscriptionTest {
     @Test
     fun expandsRelativeUrlsInNamedQualityPairs() {
         val media = SiteResponse.playback(
-            """{"playUrl":"https://example.org/watch/","url":["标清","sd.m3u8","高清","hd.m3u8"]}""",
+            """{"playUrl":"https://example.org/watch/","format":"application/vnd.apple.mpegurl","url":["标清","sd.m3u8","高清","hd.m3u8"]}""",
         )
+        assertEquals("application/vnd.apple.mpegurl", media.format)
         assertEquals("https://example.org/watch/sd.m3u8", media.url)
         assertEquals(listOf("标清", "高清"), media.qualities.map { it.name })
         assertEquals("https://example.org/watch/hd.m3u8", media.qualities.last().url)

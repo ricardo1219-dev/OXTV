@@ -128,6 +128,12 @@ Desktop 使用共享 Compose 的首页、搜索、详情、播放记录和设置
 
 Desktop 入口先创建 Compose 窗口，然后在后台读取启动设置和播放记录。恢复订阅复用共享层的导入状态，首屏通过 `SubscriptionLoading` 显示等待提示。MediaMP 首次打开播放器时在后台初始化，`DesktopBrowser` 按需启动 JCEF。
 
+共享播放请求保留 FongMi 的 `format`。Desktop 的 `MediaRelay` 使用同一套 OkHttp 会话处理中继鉴权和 Range。`DashManifest` 将 MPD 的资源路径改写到带令牌的回环地址，分段模板仍由 libmpv 展开。
+
+Desktop 在 `type: 3` 入口按 API 类型把 Python 源交给 `DesktopPythonRuntime`。每个使用中的站点保留一个 CPython 进程，进程通过标准输入输出交换消息。`PythonNetwork` 用现有的 Desktop 网络会话执行脚本请求，播放代理复用 `MediaRelay`。订阅切换会释放进程，站点的持久数据跨启动保留。Android 接入时继续使用同一 `SpiderRuntime` 接口。
+
+Apple Silicon 打包时，Gradle 的 `prepareMacPython` 获取并校验固定版本的 CPython 归档，在生成 JVM 运行时后复制到应用包的 `Contents/runtime/Contents/Home/oxtv-python/`。打包版从该目录启动解释器。开发启动继续支持本机 Python 和 `OXTV_PYTHON`。
+
 ```text
 OXTV/
 ├── .codex/
@@ -192,11 +198,15 @@ OXTV/
 │       │   │       ├── DesktopBrowser.kt
 │       │   │       ├── ConfigBrowserSurface.kt
 │       │   │       ├── DesktopSpiderRuntime.kt
+│       │   │       ├── python/
+│       │   │       │   ├── DesktopPythonRuntime.kt
+│       │   │       │   └── PythonNetwork.kt
 │       │   │       ├── DesktopNativeBridge.kt
 │       │   │       ├── DesktopGoProxy.kt
 │       │   │       ├── DexConstructors.kt
 │       │   │       ├── DesktopNetwork.kt
 │       │   │       ├── MediaRelay.kt
+│       │   │       ├── DashManifest.kt
 │       │   │       └── DesktopPlayer.kt
 │       │   ├── android/
 │       │   │   ├── app/ActivityThread.kt、Application.kt
@@ -212,7 +222,13 @@ OXTV/
 │       ├── main/java/
 │       │   ├── android/content/SharedPreferences.java
 │       │   └── com/github/unidbg/linux/android/dvm/jni/GuestFileAccess.java
-│       ├── main/resources/compat/native-bridge.jar
+│       ├── main/resources/
+│       │   ├── compat/native-bridge.jar
+│       │   └── python/
+│       │       ├── worker.py
+│       │       ├── base/spider.py
+│       │       ├── runtime/loader.py
+│       │       └── LICENSE、README.md
 │       └── test/kotlin/
 │           ├── DesktopServicesTest.kt
 │           ├── SpiderRuntimeTest.kt

@@ -36,6 +36,7 @@ data class MediaRequest(
     val needsParsing: Boolean = false,
     val qualities: List<Quality> = emptyList(),
     val useParseService: Boolean = false,
+    val format: String = "",
 )
 
 object SiteResponse {
@@ -106,6 +107,7 @@ object SiteResponse {
             needsParsing,
             options,
             explicitParser || needsParsing && prefix.isEmpty() && root.text("flag").ifBlank { flag } in parseFlags,
+            format = root.text("format"),
         )
     }
 

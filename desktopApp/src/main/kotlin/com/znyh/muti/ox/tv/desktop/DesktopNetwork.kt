@@ -104,11 +104,15 @@ internal class DesktopNetwork(subscription: Subscription? = null) {
         return true
     }
 
+    fun forgetCookies(site: Site) {
+        sessions.remove(site.key)
+    }
+
     fun execute(
         request: Request, site: Site? = null, timeoutMs: Int? = null, followRedirects: Boolean = true,
-        streaming: Boolean = false, defaultReferer: String? = null,
+        streaming: Boolean = false, defaultReferer: String? = null, cookiesEnabled: Boolean = true,
     ): Response {
-        val client = session(site).first
+        val client = if (cookiesEnabled) session(site).first else configured
         var current = request
         repeat(11) { index ->
             val useSite = current.url.sameOrigin(request.url)

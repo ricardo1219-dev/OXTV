@@ -17,7 +17,36 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
 internal class MediaRelay(private val network: DesktopNetwork) : AutoCloseable {
-    private data class Target(val url: HttpUrl, val headers: Map<String, String>, val site: Site?)
+    private enum class Manifest(val mime: String) {
+        HLS("application/vnd.apple.mpegurl"), DASH("application/dash+xml");
+
+        companion object {
+            fun fromFormat(format: String): Manifest? = when {
+                format.contains("mpegurl", true) || format.equals("hls", true) || format.equals("m3u8", true) -> HLS
+                format.contains("dash+xml", true) || format.equals("dash", true) || format.equals("mpd", true) -> DASH
+                else -> null
+            }
+
+            fun fromUrl(url: HttpUrl): Manifest? = when {
+                url.encodedPath.endsWith(".m3u8", true) -> HLS
+                url.encodedPath.endsWith(".mpd", true) || url.encodedPath.contains("/proxy/mpd/") -> DASH
+                else -> null
+            }
+        }
+    }
+
+    private data class Target(
+        val url: HttpUrl,
+        val headers: Map<String, String>,
+        val site: Site?,
+        val manifest: Manifest? = null,
+        val dashOrigin: Boolean = false,
+    ) {
+        fun child(destination: HttpUrl): Target {
+            val sameOrigin = destination.sameOrigin(url)
+            return Target(destination, headers.takeIf { sameOrigin }.orEmpty(), site.takeIf { sameOrigin })
+        }
+    }
     private val executor = Executors.newFixedThreadPool(8) { Thread(it, "oxtv-media").apply { isDaemon = true } }
     private val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
     private val secret = UUID.randomUUID().toString()
@@ -39,6 +68,7 @@ internal class MediaRelay(private val network: DesktopNetwork) : AutoCloseable {
     init {
         server.executor = executor
         server.createContext("/media/") { serve(it, ::media) }
+        server.createContext("/dash/") { serve(it, ::dash) }
         server.createContext("/proxy") { serve(it, ::spiderProxy) }
         server.start()
     }
@@ -49,15 +79,41 @@ internal class MediaRelay(private val network: DesktopNetwork) : AutoCloseable {
         if (remote.port == server.address.port && remote.host == "127.0.0.1" &&
             (hasLegacyToken(remote) || remote.encodedPath == "/proxy" && remote.queryParameter("token") == secret)
         ) return request.url
-        return register(Target(remote, request.headers, site))
+        val manifest = Manifest.fromFormat(request.format) ?: Manifest.fromUrl(remote)
+        return register(Target(remote, request.headers, site, manifest))
     }
 
-    private fun register(target: Target): String {
-        val token = handles.computeIfAbsent(target) {
+    private fun tokenFor(target: Target): String =
+        handles.computeIfAbsent(target) {
             UUID.randomUUID().toString().also { id -> targets[id] = target }
         }
+
+    private fun register(target: Target): String {
+        val extension = when (target.manifest) {
+            Manifest.HLS -> ".m3u8"
+            Manifest.DASH -> ".mpd"
+            null -> ""
+        }
         val name = target.url.encodedPath.substringAfterLast('/').ifBlank { "stream" }
-        return "$base/media/$token/$name"
+        val fileName = if (name.endsWith(extension, true)) name else name + extension
+        return "$base/media/${tokenFor(target)}/$fileName"
+    }
+
+    private fun dashUrl(parent: Target, remote: HttpUrl): String {
+        if (remote.host == "127.0.0.1" && remote.port == server.address.port) return remote.toString()
+        val origin = remote.newBuilder().encodedPath("/").query(null).fragment(null).build()
+        val token = tokenFor(parent.child(origin).copy(dashOrigin = true))
+        val query = remote.encodedQuery?.let { "?$it" }.orEmpty()
+        return "$base/dash/$token${remote.encodedPath}$query"
+    }
+
+    private fun dash(exchange: HttpExchange) {
+        val path = exchange.requestURI.rawPath.removePrefix("/dash/")
+        val origin = targets[path.substringBefore('/')]?.takeIf(Target::dashOrigin)
+            ?: return exchange.sendResponseHeaders(404, -1)
+        val remote = origin.url.newBuilder().encodedPath("/" + path.substringAfter('/', ""))
+            .encodedQuery(exchange.requestURI.rawQuery).build()
+        relay(exchange, origin.copy(url = remote))
     }
 
     private fun serve(exchange: HttpExchange, handler: (HttpExchange) -> Unit) {
@@ -73,50 +129,60 @@ internal class MediaRelay(private val network: DesktopNetwork) : AutoCloseable {
 
     private fun media(exchange: HttpExchange) {
         val token = exchange.requestURI.path.removePrefix("/media/").substringBefore('/')
-        val target = targets[token] ?: return exchange.sendResponseHeaders(404, -1)
+        val target = targets[token]?.takeUnless(Target::dashOrigin)
+            ?: return exchange.sendResponseHeaders(404, -1)
+        relay(exchange, target)
+    }
+
+    private fun relay(exchange: HttpExchange, target: Target) {
         val head = exchange.requestMethod == "HEAD"
         val range = exchange.requestHeaders.getFirst("Range")
+        val hint = target.manifest ?: Manifest.fromUrl(target.url)
         val request = Request.Builder().url(target.url).apply {
             for ((name, value) in target.headers) {
-                if (name.lowercase() !in setOf("range", "accept-encoding", "host", "connection", "content-length")) {
+                if (name.lowercase() !in setOf("range", "if-range", "accept-encoding", "host", "connection", "content-length")) {
                     header(name, value)
                 }
             }
             if (head) head()
-            // A rewritten playlist has different bytes and must be served as a complete response.
-            if (range != null && (head || !target.url.hasHlsExtension())) header("Range", range)
+            if (range != null && (head || hint == null)) {
+                header("Range", range)
+                exchange.requestHeaders.getFirst("If-Range")?.let { header("If-Range", it) }
+            }
         }.build()
         network.execute(request, target.site, streaming = true).use { response ->
-            if (!head && response.code == 206 && response.isPlaylist()) {
+            val manifest = if (!head) response.detectManifest(hint) else null
+            if (manifest != null && response.code == 206 && request.header("Range") != null) {
                 response.close()
-                val full = request.newBuilder().removeHeader("Range").build()
-                network.execute(full, target.site, streaming = true).use { relayResponse(exchange, target, it) }
-            } else relayResponse(exchange, target, response)
+                val full = request.newBuilder().removeHeader("Range").removeHeader("If-Range").build()
+                network.execute(full, target.site, streaming = true).use {
+                    relayResponse(exchange, target, it, it.detectManifest(manifest))
+                }
+            } else relayResponse(exchange, target, response, manifest)
         }
     }
 
-    private fun relayResponse(exchange: HttpExchange, target: Target, response: Response) {
-        if (exchange.requestMethod != "HEAD" && response.code == 200 && response.isPlaylist()) {
-            val source = response.body.byteStream().readLimited(2 * 1024 * 1024).decodeToString()
+    private fun relayResponse(exchange: HttpExchange, target: Target, response: Response, manifest: Manifest?) {
+        if (manifest != null && (response.code == 200 || response.hasFullContentRange())) {
+            val source = response.body.byteStream().readLimited(2 * 1024 * 1024)
             val effective = response.request.url
-            fun local(path: String): String {
-                val remote = effective.resolve(path) ?: return path
-                val sameOrigin = remote.sameOrigin(target.url)
-                return register(Target(remote, target.headers.takeIf { sameOrigin }.orEmpty(),
-                    target.site.takeIf { sameOrigin }))
-            }
-            val attribute = Regex("URI=\"([^\"]+)\"")
-            val updated = source.lineSequence().joinToString("\n") { line ->
-                when {
-                    line.isBlank() -> line
-                    line.startsWith('#') -> attribute.replace(line) { "URI=\"${local(it.groupValues[1])}\"" }
-                    else -> local(line.trim())
+            val updated = when (manifest) {
+                Manifest.DASH -> DashManifest.rewrite(source, effective) { dashUrl(target, it) }
+                Manifest.HLS -> {
+                    fun local(path: String): String = effective.resolve(path)?.let { register(target.child(it)) } ?: path
+                    source.decodeToString().removePrefix("\uFEFF").lineSequence().joinToString("\n") { line ->
+                        when {
+                            line.isBlank() -> line
+                            line.startsWith('#') -> HlsUriAttribute.replace(line) { "URI=\"${local(it.groupValues[1])}\"" }
+                            else -> local(line.trim())
+                        }
+                    }.encodeToByteArray()
                 }
-            }.encodeToByteArray()
-            exchange.responseHeaders.set("Content-Type", "application/vnd.apple.mpegurl")
-            send(exchange, response.code, updated.size.toLong(), ByteArrayInputStream(updated))
+            }
+            exchange.responseHeaders.set("Content-Type", manifest.mime)
+            send(exchange, 200, updated.size.toLong(), ByteArrayInputStream(updated))
         } else {
-            for (name in listOf("Content-Type", "Content-Range", "Accept-Ranges", "Content-Encoding", "ETag")) {
+            for (name in listOf("Content-Type", "Content-Range", "Accept-Ranges", "Content-Encoding", "ETag", "Last-Modified")) {
                 response.header(name)?.let { exchange.responseHeaders.set(name, it) }
             }
             val size = response.header("Content-Length")?.toLongOrNull()
@@ -124,14 +190,29 @@ internal class MediaRelay(private val network: DesktopNetwork) : AutoCloseable {
         }
     }
 
-    private fun HttpUrl.hasHlsExtension(): Boolean =
-        encodedPath.endsWith(".m3u8", ignoreCase = true)
+    private fun Response.detectManifest(hint: Manifest?): Manifest? {
+        if (code != 200 && code != 206) return null
+        val contentType = header("Content-Type").orEmpty()
+        (Manifest.fromFormat(contentType) ?: hint ?: Manifest.fromUrl(request.url))?.let { return it }
+        if (contentType.startsWith("video/", true) || contentType.startsWith("audio/", true)) return null
+        if (code == 206 && header("Content-Range")?.startsWith("bytes 0-") != true) return null
+        val source = body.source()
+        val offset = if (source.rangeEquals(0, Utf8Bom)) 3L else 0L
+        if (source.rangeEquals(offset, HlsSignature)) return Manifest.HLS
+        if (!source.request(offset + 1) || source.buffer[offset].toInt().toChar() !in "< \t\r\n") return null
+        val peek = source.peek()
+        peek.request(4096)
+        val prefix = peek.readUtf8(minOf(4096L, peek.buffer.size)).removePrefix("\uFEFF")
+        return Manifest.DASH.takeIf { DashSignature.containsMatchIn(prefix) }
+    }
 
-    private fun Response.isPlaylist(): Boolean =
-        header("Content-Type").orEmpty().contains("mpegurl", ignoreCase = true) ||
-            request.url.hasHlsExtension() ||
-            (code == 200 || header("Content-Range")?.startsWith("bytes 0-") == true) &&
-            body.source().rangeEquals(0, HlsSignature)
+    private fun Response.hasFullContentRange(): Boolean {
+        if (code != 206) return false
+        val range = header("Content-Range")?.removePrefix("bytes 0-") ?: return false
+        val end = range.substringBefore('/').toLongOrNull() ?: return false
+        val total = range.substringAfter('/', "").toLongOrNull() ?: return false
+        return total > 0 && end == total - 1
+    }
 
     private fun spiderProxy(exchange: HttpExchange) {
         val request = "$base${exchange.requestURI}".toHttpUrl()
@@ -192,5 +273,8 @@ internal class MediaRelay(private val network: DesktopNetwork) : AutoCloseable {
 
     private companion object {
         val HlsSignature = "#EXTM3U".encodeUtf8()
+        val HlsUriAttribute = Regex("URI=\"([^\"]+)\"")
+        val Utf8Bom = "\uFEFF".encodeUtf8()
+        val DashSignature = Regex("""\A\s*(?:<\?.*?\?>\s*|<!--.*?-->\s*)*<(?:[\w.-]+:)?MPD(?=[\s/>])""", RegexOption.DOT_MATCHES_ALL)
     }
 }
