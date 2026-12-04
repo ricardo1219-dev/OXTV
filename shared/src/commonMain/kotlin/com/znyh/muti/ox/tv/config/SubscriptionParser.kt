@@ -31,8 +31,9 @@ data class Site(
     val categories: List<String> = emptyList(),
     val playUrl: String = "",
 ) {
-    val isPython: Boolean get() = protocol == SiteProtocol.CATVOD && !api.startsWith("csp_") && api.isPythonSource()
-    val isQuickJs: Boolean get() = protocol == SiteProtocol.CATVOD && !api.startsWith("csp_") && api.isQuickJsSource()
+    val isNode: Boolean get() = protocol == SiteProtocol.CATVOD && api.startsWith("node:")
+    val isPython: Boolean get() = protocol == SiteProtocol.CATVOD && !isNode && !api.startsWith("csp_") && api.isPythonSource()
+    val isQuickJs: Boolean get() = protocol == SiteProtocol.CATVOD && !isNode && !api.startsWith("csp_") && api.isQuickJsSource()
 }
 
 data class HostHeaders(val hosts: List<String>, val headers: Map<String, String>)
@@ -65,7 +66,7 @@ object SubscriptionParser {
             val api = when {
                 protocol != SiteProtocol.CATVOD ->
                     runCatching { resolveUrl(rawApi, baseUrl) }.getOrNull()?.takeIf(::isHttpUrl)
-                rawApi.startsWith("csp_") -> rawApi
+                rawApi.startsWith("csp_") || rawApi.startsWith("node:") -> rawApi
                 rawApi.isQuickJsSource() || rawApi.isPythonSource() ->
                     runCatching { resolveUrl(rawApi, baseUrl) }.getOrNull()?.takeIf {
                         isHttpUrl(it) || it.startsWith("file:") && baseUrl?.startsWith("file:") == true

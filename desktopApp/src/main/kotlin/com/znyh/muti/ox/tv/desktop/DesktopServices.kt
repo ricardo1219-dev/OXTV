@@ -1,9 +1,11 @@
 package com.znyh.muti.ox.tv.desktop
 
 import androidx.compose.ui.graphics.ImageBitmap
+import com.znyh.muti.ox.tv.config.NodeConfig
 import com.znyh.muti.ox.tv.config.Site
 import com.znyh.muti.ox.tv.config.Subscription
 import com.znyh.muti.ox.tv.config.SubscriptionParser
+import com.znyh.muti.ox.tv.desktop.nodejs.DesktopNodeRuntime
 import com.znyh.muti.ox.tv.desktop.python.DesktopPythonRuntime
 import com.znyh.muti.ox.tv.desktop.quickjs.DesktopQuickJsRuntime
 import com.znyh.muti.ox.tv.search.ImportInput
@@ -36,7 +38,10 @@ internal class DesktopServices(
     private val root: File,
     private val preferences: Preferences = Preferences.userRoot().node("/com/znyh/muti/ox/tv/desktop"),
 ) : AutoCloseable {
-    private class Session(root: File, val subscription: Subscription?, val posterScope: String) : AutoCloseable {
+    private class Session(
+        root: File, val subscription: Subscription?, val posterScope: String,
+        private val node: DesktopNodeRuntime? = null,
+    ) : AutoCloseable {
         val network = DesktopNetwork(subscription)
         val relay = MediaRelay(network)
         val runtime = DesktopSpiderRuntime(root, network, relay.proxyEndpoint, relay::legacyProxyUrl)
@@ -44,6 +49,7 @@ internal class DesktopServices(
         private val quickJs = DesktopQuickJsRuntime(root.resolve("quickjs"), network, relay::legacyProxyUrl)
         val client = SpiderSourceClient(object : SpiderRuntime {
             override suspend fun call(site: Site, operation: SpiderCall): String = when {
+                site.isNode -> requireNode().call(site, operation)
                 site.isQuickJs -> quickJs.call(site, operation)
                 site.isPython -> python.call(site, operation)
                 else -> runtime.call(site, operation)
@@ -54,6 +60,7 @@ internal class DesktopServices(
             relay.proxy = { siteKey, parameters ->
                 subscription?.sites?.firstOrNull { it.key == siteKey }?.let { site ->
                     when {
+                        site.isNode -> if (parameters["do"] == "node") requireNode().proxy(site, parameters) else null
                         site.isQuickJs -> if (parameters["do"] == "js") quickJs.proxy(site, parameters) else null
                         site.isPython -> if (parameters["do"] == "py") python.proxy(site, parameters) else null
                         else -> runtime.proxy(site, parameters)
@@ -61,6 +68,9 @@ internal class DesktopServices(
                 }
             }
         }
+
+        private fun requireNode(): DesktopNodeRuntime =
+            checkNotNull(node) { "该站点需要先导入 Node.js 的 index.js.md5 订阅" }
 
         private suspend fun requestSite(
             site: Site?,
@@ -96,7 +106,11 @@ internal class DesktopServices(
                 try {
                     python.close()
                 } finally {
-                    runtime.close()
+                    try {
+                        node?.close()
+                    } finally {
+                        runtime.close()
+                    }
                 }
             }
         }
@@ -118,7 +132,28 @@ internal class DesktopServices(
     }
 
     suspend fun import(source: ImportInput): SearchSession = runInterruptible(Dispatchers.IO) {
-        val (text, base) = when (source) {
+        val inputAddress = when (source) {
+            is ImportInput.Url -> source.url
+            is ImportInput.File -> source.uri
+            is ImportInput.Text -> null
+        }
+        val node = inputAddress?.takeIf(NodeConfig::isSource)?.let {
+            DesktopNodeRuntime.prepare(root.resolve(hash(it)).resolve("nodejs"), it, current.network)
+        }
+        try {
+            if (node != null) activate(source, node.loadConfig(), inputAddress, node)
+            else {
+                val (text, base) = readSubscription(source)
+                activate(source, text, base, null)
+            }
+        } catch (error: Throwable) {
+            node?.close()
+            throw error
+        }
+    }
+
+    private fun readSubscription(source: ImportInput): Pair<String, String?> =
+        when (source) {
             is ImportInput.Text -> source.text to null
             is ImportInput.Url -> current.network.execute(Request.Builder().url(source.url).build()).use {
                 check(it.isSuccessful) { "订阅请求失败（HTTP ${it.code}）" }
@@ -128,10 +163,14 @@ internal class DesktopServices(
                 it.readLimited(ConfigLimit).decodeToString() to source.uri
             }
         }
+
+    private fun activate(source: ImportInput, text: String, base: String?, node: DesktopNodeRuntime?): SearchSession {
         require(text.encodeToByteArray().size <= ConfigLimit) { "订阅配置超过 4 MiB" }
         val subscription = SubscriptionParser.parse(text, base)
+        if (Thread.currentThread().isInterrupted) throw InterruptedException("订阅加载已取消")
+        node?.acceptConfig()
         val runtimeKey = hash(base ?: text)
-        val next = Session(root.resolve(runtimeKey), subscription, hash("${base.orEmpty()}\u0000$text"))
+        val next = Session(root.resolve(runtimeKey), subscription, hash("${base.orEmpty()}\u0000$text"), node)
         val old = current
         current = next
         retire.execute(old::close)
@@ -147,7 +186,7 @@ internal class DesktopServices(
         val configUrls = subscription.sites.filter { it.isWexConfig() }
             .associate { it.key to next.relay.spiderConfigUrl(it.key) }
         val historyScope = (source as? ImportInput.Url)?.url?.let(::hash) ?: runtimeKey
-        SearchSession(subscription, next.client, configUrls, historyScope)
+        return SearchSession(subscription, next.client, configUrls, historyScope)
     }
 
     suspend fun mediaUrl(playback: Playback): String {
@@ -159,6 +198,7 @@ internal class DesktopServices(
         val session = current
         val site = playback.site
         val proxyAction = when {
+            site?.isNode == true -> "node"
             site?.isQuickJs == true -> "js"
             site?.isPython == true -> "py"
             else -> null

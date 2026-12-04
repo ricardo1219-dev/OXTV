@@ -239,7 +239,7 @@ internal class MediaRelay(private val network: DesktopNetwork) : AutoCloseable {
         val parameters = request.queryParameterNames.minus(setOf("token", "siteKey"))
             .associateWith { request.queryParameter(it).orEmpty() }.toMutableMap()
         parameters["siteKey"] = siteKey
-        for (name in listOf("Range", "If-Range", "User-Agent", "Referer")) {
+        for (name in listOf("Range", "If-Range", "User-Agent", "Referer", "Origin")) {
             exchange.requestHeaders.getFirst(name)?.let { parameters[name.lowercase()] = it }
         }
         val response = proxy?.invoke(siteKey, parameters) ?: return exchange.sendResponseHeaders(404, -1)

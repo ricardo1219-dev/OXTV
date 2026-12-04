@@ -79,58 +79,16 @@ tasks.withType<org.jetbrains.compose.reload.gradle.ComposeHotRun>().configureEac
 
 if (providers.systemProperty("os.name").get().startsWith("Mac")) {
     if (providers.systemProperty("os.arch").get() == "aarch64") {
-        val pythonRelease = "20261201"
-        val pythonVersion = "3.14.10"
-        val pythonArchive = "cpython-$pythonVersion+$pythonRelease-aarch64-apple-darwin-install_only_stripped.tar.gz"
-        val pythonUrl = "https://github.com/astral-sh/python-build-standalone/releases/download/$pythonRelease/" +
-            pythonArchive.replace("+", "%2B")
-        val pythonSha256 = "3106ec6408d5b9ebbb759ca09a1206e5191223d571af57de5fb34fe8c30fa703"
-        val pythonDownload = layout.buildDirectory.file("python/downloads/$pythonArchive")
-        val pythonRuntime = layout.buildDirectory.dir("python/runtime")
-        val prepareMacPython = tasks.register("prepareMacPython") {
-            inputs.property("url", pythonUrl)
-            inputs.property("sha256", pythonSha256)
-            outputs.dir(pythonRuntime)
-            doLast {
-                val archive = pythonDownload.get().asFile
-                fun checksumMatches(file: File): Boolean = file.isFile && HexFormat.of().formatHex(
-                    MessageDigest.getInstance("SHA-256").digest(file.readBytes())
-                ) == pythonSha256
-
-                if (!checksumMatches(archive)) {
-                    archive.parentFile.mkdirs()
-                    val pending = archive.resolveSibling("${archive.name}.part")
-                    check(ProcessBuilder("/usr/bin/curl", "--fail", "--silent", "--show-error", "--location",
-                        "--proto", "=https", "--retry", "2", "--connect-timeout", "15", "--max-time", "180",
-                        "--output", pending.path, pythonUrl).inheritIO().start().waitFor() == 0) {
-                        "无法下载 Apple Silicon CPython $pythonVersion"
-                    }
-                    check(checksumMatches(pending)) { "CPython 归档 SHA-256 校验失败" }
-                    Files.move(pending.toPath(), archive.toPath(), REPLACE_EXISTING)
-                }
-
-                val staged = Files.createTempDirectory(temporaryDir.toPath(), "python-").toFile()
-                try {
-                    check(ProcessBuilder("/usr/bin/tar", "-xzf", archive.path, "-C", staged.path,
-                        "--strip-components", "1").inheritIO().start().waitFor() == 0) { "无法解包 CPython" }
-                    check(staged.resolve("bin/python3").canExecute()) { "CPython 归档缺少可执行解释器" }
-                    val runtime = pythonRuntime.get().asFile
-                    check(runtime.deleteRecursively()) { "无法清理旧的内置 Python 运行时" }
-                    Files.move(staged.toPath(), runtime.toPath())
-                } finally {
-                    staged.deleteRecursively()
-                }
-            }
-        }
-        tasks.withType<AbstractJLinkTask>().configureEach {
-            dependsOn(prepareMacPython)
-            inputs.dir(pythonRuntime)
-            doLast {
-                val bundledPython = destinationDir.get().asFile.resolve("oxtv-python")
-                check(ProcessBuilder("/usr/bin/ditto", pythonRuntime.get().asFile.path, bundledPython.path)
-                    .inheritIO().start().waitFor() == 0) { "无法将 CPython 复制到应用运行时" }
-            }
-        }
+        val pythonArchive = "cpython-3.14.10+20261201-aarch64-apple-darwin-install_only_stripped.tar.gz"
+        bundleMacRuntime("Python", pythonArchive,
+            "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/" +
+                pythonArchive.replace("+", "%2B"),
+            "3106ec6408d5b9ebbb759ca09a1206e5191223d571af57de5fb34fe8c30fa703", "bin/python3")
+        val nodeArchive = "node-v24.23.0-darwin-arm64.tar.xz"
+        val nodeRoot = nodeArchive.removeSuffix(".tar.xz")
+        bundleMacRuntime("Node", nodeArchive, "https://nodejs.org/dist/v24.23.0/$nodeArchive",
+            "4826b81554389e505b393282725544a0dbf3604701d6a1f3701810632200c017",
+            "bin/node", listOf("$nodeRoot/bin/node", "$nodeRoot/LICENSE"))
     }
     val cefFramework = desktopJbr.map {
         it.metadata.installationPath.dir("../Frameworks/cef_server.app").asFile.canonicalFile
@@ -142,6 +100,58 @@ if (providers.systemProperty("os.name").get().startsWith("Mac")) {
             val target = destinationDir.get().asFile.resolve("cef_server.app")
             check(ProcessBuilder("/usr/bin/ditto", cefFramework.get().path, target.path)
                 .inheritIO().start().waitFor() == 0) { "无法复制 JCEF macOS 框架" }
+        }
+    }
+}
+
+fun bundleMacRuntime(
+    name: String, archiveName: String, url: String, sha256: String, executable: String,
+    members: List<String> = emptyList(),
+) {
+    val component = name.lowercase()
+    val download = layout.buildDirectory.file("$component/downloads/$archiveName")
+    val runtime = layout.buildDirectory.dir("$component/runtime")
+    val prepare = tasks.register("prepareMac$name") {
+        inputs.properties(mapOf("url" to url, "sha256" to sha256, "members" to members))
+        outputs.dir(runtime)
+        doLast {
+            val archive = download.get().asFile
+            fun matches(file: File): Boolean = file.isFile && HexFormat.of().formatHex(
+                MessageDigest.getInstance("SHA-256").digest(file.readBytes())
+            ) == sha256
+
+            if (!matches(archive)) {
+                archive.parentFile.mkdirs()
+                val pending = archive.resolveSibling("${archive.name}.part")
+                check(ProcessBuilder("/usr/bin/curl", "--fail", "--silent", "--show-error", "--location",
+                    "--proto", "=https", "--retry", "2", "--connect-timeout", "15", "--max-time", "180",
+                    "--output", pending.path, url).inheritIO().start().waitFor() == 0) {
+                    "无法下载 Apple Silicon $name 运行时"
+                }
+                check(matches(pending)) { "$name 归档 SHA-256 校验失败" }
+                Files.move(pending.toPath(), archive.toPath(), REPLACE_EXISTING)
+            }
+
+            val stage = Files.createTempDirectory(temporaryDir.toPath(), "$component-").toFile()
+            try {
+                val extract = listOf("/usr/bin/tar", "-xf", archive.path, "-C", stage.path, "--strip-components", "1")
+                check(ProcessBuilder(extract + members).inheritIO().start().waitFor() == 0) { "无法解包 $name" }
+                check(stage.resolve(executable).canExecute()) { "$name 归档缺少可执行文件" }
+                val target = runtime.get().asFile
+                check(target.deleteRecursively()) { "无法清理旧的 $name 运行时" }
+                Files.move(stage.toPath(), target.toPath())
+            } finally {
+                stage.deleteRecursively()
+            }
+        }
+    }
+    tasks.withType<AbstractJLinkTask>().configureEach {
+        dependsOn(prepare)
+        inputs.dir(runtime)
+        doLast {
+            val target = destinationDir.get().asFile.resolve("oxtv-$component")
+            check(ProcessBuilder("/usr/bin/ditto", runtime.get().asFile.path, target.path)
+                .inheritIO().start().waitFor() == 0) { "无法将 $name 复制到应用运行时" }
         }
     }
 }

@@ -38,6 +38,7 @@ OXTV KMP 以 FongMi-TV `e296b59` 为功能和协议基准。Desktop 首先交付
 - **Python 蜘蛛。** I01 在 Desktop 支持订阅中的 `type: 3` Python 源。复用 FongMi 的模块加载器和蜘蛛调用协议，脚本的 HTTP 请求走 Desktop OkHttp，回环代理按站点处理 Range 与流响应。独立 Python 3.9 和 3.14 样本验证了依赖、调用、存储和宿主消息。Android 的 Chaquopy 运行时及 JS、弹窗和实时回调的宿主兼容仍待接入。
 - **内置 CPython。** I01、J03 已生成自带 CPython 3.14.10 的 Apple Silicon `.app`。应用包的运行时代码在无效 `OXTV_PYTHON` 和受限 PATH 下成功启动内置解释器，执行本地蜘蛛代理并正常退出。应用包通过本地签名校验，待使用真实订阅验收。
 - **QuickJS 蜘蛛。** I02 在 Desktop 接入 FongMi 的 `catvod` SDK 和 ES 模块协议。本地和远程模块使用同一调用链，网络层支持站点请求头、Cookie 会话、缓存、持久化存储及带 Range 的媒体流代理。样本覆盖静态与动态模块、搜索取消后重试、HTML 查询和二进制分片传输。
+- **Node.js 订阅和蜘蛛。** I03 在 Desktop 复用 FongMi 的配置包、回环启动及 HTTP 蜘蛛协议。支持 `index.js.md5` 订阅、两份脚本的 MD5、可选 RSA 签名及已信任密钥校验。同一个 Node.js 进程处理配置和站点请求。本地与 HTTP 样本覆盖签名导入、搜索、详情、带 Range 的代理，以及更新校验失败后继续使用原订阅。Apple Silicon `.app` 中的 Node.js 24.23.0 已用受限 PATH 和无效 `OXTV_NODE` 验证能加载本地订阅。
 - **Wex 蜘蛛配置。** A07 的 Desktop 入口在应用内打开订阅自带的配置页。「夸克」分类默认显示「夸克网盘」登录卡片，「夸克注册」保留独立入口。真实蜘蛛集成测试覆盖夸克卡片顺序、JCEF 页面加载、同源状态回调、二维码 PNG 和设置写盘后回读。Ricardo 已用夸克 App 扫码登录并播放了夸克资源，已确认凭据写入该订阅和蜘蛛包的应用目录。其他网盘、通用 `action` 和 Android 原生弹窗兼容仍待验收。
 - **待验收。** A05/A06 仍需更多真实蜘蛛样本、宿主 API、包并行与切换验证，以及弹幕回调。B01/B03 仍需验证 DoH、代理细节和自定义 `/chunk`。D02–D04 仍需多格式、动态网页嗅探和完整控制实测。
 - **开发验收。** 使用 `./gradlew :desktopApp:hotRun` 可直接启动 Desktop。上述真实蜘蛛复测走 Desktop 应用使用的同一运行时入口，并通过 Desktop 与共享 JVM 测试。
@@ -121,7 +122,9 @@ OXTV KMP 以 FongMi-TV `e296b59` 为功能和协议基准。Desktop 首先交付
 - [ ] **I02 QuickJS 蜘蛛运行时** — **部分完成。** 两端复用共享蜘蛛调用协议。
   - [w] Desktop 已接入 QuickJS ES 模块、首页、分类、搜索分页、详情、取流及站点代理。待用真实订阅验收，并补 WebSocket、WASM、弹窗回调、生成器媒体流及其他扩展宿主能力。
   - [ ] Android 接入 QuickJS 原生运行库与平台宿主能力。
-- [ ] **I03 Node.js 蜘蛛及配置运行时** — 每个平台用同一个 Node.js 模块承载站点蜘蛛和 Node.js 订阅配置两条调用链。
+- [ ] **I03 Node.js 蜘蛛及配置运行时** — **部分完成。** 每个平台用同一个 Node.js 模块承载站点蜘蛛和 Node.js 订阅配置。
+  - [w] Desktop 已接入 FongMi 配置包、`node:` 站点和播放代理，Apple Silicon 打包配置内置 Node.js 24.23.0。待验收真实订阅和播放，网页、弹幕等宿主交互由对应功能跟踪。
+  - [ ] Android 接入 Node.js 原生服务和平台宿主能力。
 - [ ] **I04 模块管理** — 安装、更新、移除、版本及平台兼容状态。
 - [ ] **I05 专用资源与运行时** — Thunder、TVBus、BD-J、YouTube 等入口，分别验证平台依赖。
 
@@ -129,7 +132,7 @@ OXTV KMP 以 FongMi-TV `e296b59` 为功能和协议基准。Desktop 首先交付
 
 - [ ] **J01 共享界面** — **部分完成。** 导航、墨绿色主题、设置及加载、空白和错误状态已接入。待补主题切换、壁纸和可调图片尺寸。
 - [ ] **J02 Desktop 交互** — **部分完成。** 窗口、媒体菜单和文件选择已有入口，深色原生标题栏已接入。待补拖放及完整快捷键、键盘焦点适配，待验收标题栏变更。
-- [ ] **J03 Desktop 发布** — **部分完成。** Apple Silicon DMG 已生成，原生播放库已随包，已有打包后播放验证。Apple Silicon 的 `.app` 打包流程内置 CPython。待补版本更新和近期改动的打包回归。
+- [ ] **J03 Desktop 发布** — **部分完成。** Apple Silicon DMG 已生成，原生播放库已随包，已有打包后播放验证。Apple Silicon 的 `.app` 自带 CPython 和 Node.js，已有包内解释器运行样本。待补版本更新和近期改动的打包回归。
 - [ ] **J04 Android 手机和平板** — 接入 ART／DEX、WebView 和媒体能力，适配触控、手势和横竖屏。
 - [ ] **J05 Android TV** — 大屏布局、遥控器、焦点导航和返回后的焦点恢复。
 - [ ] **J06 Android Auto** — 在平台支持的场景接入媒体浏览、搜索及播放控制。

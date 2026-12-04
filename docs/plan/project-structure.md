@@ -23,7 +23,7 @@ OXTV/
 │   │   │   ├── config/
 │   │   │   │   ├── SubscriptionParser.kt
 │   │   │   │   ├── SubscriptionRepository.kt
-│   │   │   │   └── NodeConfigRuntime.kt      Node.js 订阅配置执行接口
+│   │   │   │   └── NodeConfig.kt      Node.js 订阅识别和站点映射
 │   │   │   ├── site/            CMS、扩展 HTTP、分类、详情与浏览页面
 │   │   │   │   ├── HttpSiteClient.kt    组装 HTTP 站点参数、补齐封面及分流取址
 │   │   │   │   └── SiteResponse.kt      目录、剧集和播放响应模型
@@ -134,6 +134,8 @@ Desktop 在 `type: 3` 入口按 API 类型分流。Python 站点各用一个 CPy
 
 Apple Silicon 打包时，Gradle 的 `prepareMacPython` 获取并校验固定版本的 CPython 归档，在生成 JVM 运行时后复制到应用包的 `Contents/runtime/Contents/Home/oxtv-python/`。打包版从该目录启动解释器。开发启动继续支持本机 Python 和 `OXTV_PYTHON`。
 
+`NodeConfig` 识别 `index.js.md5`，将 FongMi `/config` 返回的站点映射为 `node:` 路由。Desktop 校验两份脚本和可选签名清单，再启动一个仅侦听回环地址的 Node.js 进程。当前订阅的配置和蜘蛛调用共用该进程。`NodeBridge` 验证宿主消息令牌并处理启动、配置档案和 Cookie 回调。Apple Silicon 打包通过 `prepareMacNode` 将解释器复制到应用包的 `Contents/runtime/Contents/Home/oxtv-node/`。
+
 ```text
 OXTV/
 ├── .codex/
@@ -151,7 +153,9 @@ OXTV/
 │       │   │   ├── Greeting.kt
 │       │   │   ├── GreetingUtil.kt
 │       │   │   ├── Platform.kt
-│       │   │   ├── config/SubscriptionParser.kt
+│       │   │   ├── config/
+│       │   │   │   ├── SubscriptionParser.kt
+│       │   │   │   └── NodeConfig.kt
 │       │   │   ├── network/RequestRules.kt
 │       │   │   ├── playback/
 │       │   │   │   ├── PlaybackHistory.kt
@@ -203,6 +207,10 @@ OXTV/
 │       │   │       ├── quickjs/
 │       │   │       │   ├── DesktopQuickJsRuntime.kt
 │       │   │       │   └── QuickJsHost.kt
+│       │   │       ├── nodejs/
+│       │   │       │   ├── DesktopNodeRuntime.kt
+│       │   │       │   ├── NodeBridge.kt
+│       │   │       │   └── NodeBundle.kt
 │       │   │       ├── DesktopNativeBridge.kt
 │       │   │       ├── DesktopGoProxy.kt
 │       │   │       ├── DexConstructors.kt
@@ -234,12 +242,16 @@ OXTV/
 │       │   │   ├── base/spider.py
 │       │   │   ├── runtime/loader.py
 │       │   │   └── LICENSE、README.md
-│       │   └── quickjs/
-│       │       ├── js/lib/      FongMi SDK 和 Desktop 宿主模块
-│       │       ├── js/vendor/   蜘蛛可导入的 JS 工具
+│       │   ├── quickjs/
+│       │   │   ├── js/lib/      FongMi SDK 和 Desktop 宿主模块
+│       │   │   ├── js/vendor/   蜘蛛可导入的 JS 工具
+│       │   │   └── LICENSE、README.md
+│       │   └── nodejs/
+│       │       ├── bootstrap.js
 │       │       └── LICENSE、README.md
 │       └── test/kotlin/
 │           ├── DesktopServicesTest.kt
+│           ├── DesktopNodeRuntimeTest.kt
 │           ├── SpiderRuntimeTest.kt
 │           └── MediaRelayTest.kt
 ├── androidApp/
