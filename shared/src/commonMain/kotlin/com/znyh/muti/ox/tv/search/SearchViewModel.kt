@@ -14,6 +14,7 @@ import com.znyh.muti.ox.tv.spider.SpiderSourceClient
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -29,6 +30,14 @@ data class SearchSession(
 )
 data class Selection(val site: Site, val title: Title)
 data class SpiderConfigPage(val site: Site, val url: String)
+data class CategoryPage(
+    val id: String,
+    val catalog: Catalog? = null,
+    val page: Int = 0,
+    val canLoadMore: Boolean = false,
+)
+data class FolderPage(val site: Site, val title: Title, val category: CategoryPage = CategoryPage(title.id))
+
 data class Playback(
     val request: MediaRequest,
     val site: Site? = null,
@@ -50,6 +59,7 @@ data class BrowserState(
     val imported: Boolean = false,
     val homeSite: Site? = null,
     val home: Catalog? = null,
+    val homeCategory: CategoryPage? = null,
     val homeBusy: Boolean = false,
     val homeError: String? = null,
     val searchBusy: Boolean = false,
@@ -57,6 +67,9 @@ data class BrowserState(
     val history: List<String> = emptyList(),
     val selection: Selection? = null,
     val detailBusy: Boolean = false,
+    val folders: List<FolderPage> = emptyList(),
+    val folderBusy: Boolean = false,
+    val folderError: String? = null,
     val page: Int = 1,
     val canLoadMore: Boolean = false,
     val playback: Playback? = null,
@@ -110,6 +123,7 @@ class SearchViewModel(
     private var searchJob: Job? = null
     private var homeJob: Job? = null
     private var detailJob: Job? = null
+    private var folderJob: Job? = null
     private var playbackJob: Job? = null
     private var current: Query? = null
     private var playbackHistory = initialPlaybackHistory
@@ -124,6 +138,7 @@ class SearchViewModel(
                 searchJob?.cancel()
                 homeJob?.cancel()
                 detailJob?.cancel()
+                folderJob?.cancel()
                 playbackJob?.cancel()
                 current = null
                 session = updated
@@ -208,6 +223,7 @@ class SearchViewModel(
                     next.copy(
                         homeSite = previous.homeSite.takeIf { retainHome },
                         home = previous.home.takeIf { retainHome },
+                        homeCategory = previous.homeCategory.takeIf { retainHome },
                         homeBusy = previous.homeBusy && retainHome,
                         homeError = previous.homeError.takeIf { retainHome },
                         spiderConfig = previous.spiderConfig?.takeIf { it.site.key in next.spiderConfigSiteKeys },
@@ -244,25 +260,91 @@ class SearchViewModel(
             return
         }
         homeJob?.cancel()
-        mutableState.update { it.copy(homeSite = site, home = null, homeBusy = true, homeError = null, spiderConfig = null) }
-        homeJob = scope.launch {
-            try {
-                val catalog = currentSession.client.home(site)
-                ensureActive()
-                mutableState.update { it.copy(home = catalog, homeBusy = false) }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Exception) {
-                ensureActive()
-                mutableState.update { it.copy(homeBusy = false, homeError = failure.message ?: "推荐加载失败") }
+        val siteKey = site.key.lineSequence().first().take(80)
+        println("[OXTV.Home] start site=$siteKey protocol=${site.protocol}")
+        mutableState.update { it.copy(homeSite = site, home = null, homeCategory = null,
+            homeBusy = true, homeError = null, spiderConfig = null) }
+        homeJob = launchHomeRequest(site) {
+            val catalog = currentSession.client.home(site, fallbackToCategory = false)
+            val categories = catalog.categories.filter { it.id.isNotBlank() }.distinctBy { it.id }
+            val firstCategory = categories.firstOrNull()?.takeIf { catalog.items.isEmpty() }
+                ?.let { CategoryPage(it.id) }
+            ensureActive()
+            println("[OXTV.Home] loaded site=$siteKey items=${catalog.items.size} categories=${categories.size}")
+            mutableState.update { it.copy(home = catalog.copy(categories = categories),
+                homeCategory = firstCategory, homeBusy = firstCategory != null) }
+            if (firstCategory != null) {
+                fetchHomeCategory(currentSession.client, site, firstCategory)
             }
         }
     }
 
-    fun openSpiderConfig() {
-        val active = session ?: return
-        val site = state.value.sites.firstOrNull { it.key in active.spiderConfigUrls } ?: return
-        loadHome(site)
+    fun selectHomeCategory(id: String?) {
+        val current = state.value
+        val site = current.homeSite ?: return
+        val home = current.home ?: return
+        if (id == current.homeCategory?.id) return
+        if (id == null) {
+            if (home.items.isEmpty()) return
+            homeJob?.cancel()
+            mutableState.update { it.copy(homeCategory = null, homeBusy = false, homeError = null) }
+        } else if (home.categories.any { it.id == id }) {
+            loadHomeCategory(site, CategoryPage(id))
+        }
+    }
+
+    fun loadMoreHomeCategory() {
+        val current = state.value
+        val site = current.homeSite ?: return
+        val category = current.homeCategory ?: return
+        if (!current.homeBusy && category.canLoadMore) loadHomeCategory(site, category)
+    }
+
+    private fun loadHomeCategory(site: Site, category: CategoryPage) {
+        val client = session?.client ?: return
+        homeJob?.cancel()
+        mutableState.update { it.copy(homeCategory = category, homeBusy = true, homeError = null) }
+        homeJob = launchHomeRequest(site) { fetchHomeCategory(client, site, category) }
+    }
+
+    private suspend fun fetchHomeCategory(client: SpiderSourceClient, site: Site, category: CategoryPage) {
+        val loaded = fetchCategoryPage(client, site, category)
+        mutableState.update { it.copy(homeCategory = loaded, homeBusy = false) }
+    }
+
+    private suspend fun fetchCategoryPage(client: SpiderSourceClient, site: Site, category: CategoryPage): CategoryPage {
+        val page = category.page + 1
+        val next = client.category(site, category.id, page, emptyMap())
+        currentCoroutineContext().ensureActive()
+        val existing = category.catalog?.items.orEmpty()
+        val combined = (existing + next.items).distinctBy(Title::catalogKey)
+        val canLoadMore = combined.size > existing.size && (next.pages?.let { it > page } ?: true)
+        return category.copy(catalog = next.copy(items = combined), page = page, canLoadMore = canLoadMore)
+    }
+
+    private fun launchHomeRequest(site: Site, request: suspend CoroutineScope.() -> Unit) = scope.launch {
+        val siteKey = site.key.lineSequence().first().take(80)
+        try {
+            request()
+        } catch (cancelled: CancellationException) {
+            println("[OXTV.Home] cancelled site=$siteKey")
+            throw cancelled
+        } catch (failure: Exception) {
+            ensureActive()
+            println("[OXTV.Home] loadFailed site=$siteKey error=${failure::class.simpleName}")
+            mutableState.update {
+                val fallback = if (it.homeCategory != null) "分类加载失败" else "推荐加载失败"
+                it.copy(homeBusy = false, homeError = failure.message ?: fallback)
+            }
+        }
+    }
+
+    fun reloadHome() {
+        val current = state.value
+        val site = current.homeSite ?: return
+        println("[OXTV.Home] retry site=${site.key.lineSequence().first().take(80)}")
+        val category = current.homeCategory
+        if (category == null) loadHome(site) else loadHomeCategory(site, CategoryPage(category.id))
     }
 
     fun closeSpiderConfig() {
@@ -324,7 +406,10 @@ class SearchViewModel(
         val source = session?.client ?: return
         val searchService = SearchService(source, state.value.searchSettings)
         searchJob?.cancel()
-        if (page == 1) detailJob?.cancel()
+        if (page == 1) {
+            detailJob?.cancel()
+            closeFolders()
+        }
         mutableState.update {
             it.copy(searchBusy = true, message = null, page = page, canLoadMore = false,
                 selection = it.selection.takeIf { page > 1 },
@@ -341,10 +426,11 @@ class SearchViewModel(
                     val merged = if (before == null) state.results + next.copy(catalog = catalog) else {
                         state.results.map { if (it.site.key == next.site.key) next.copy(catalog = catalog) else it }
                     }
+                    val (withItems, withoutItems) = merged.partition { !it.catalog?.items.isNullOrEmpty() }
                     val hasNextPage = query.sites.size == 1 &&
                         (next.failure != null && page > 1 ||
                             (next.catalog?.pages?.let { it > page } ?: next.catalog?.items?.isNotEmpty() == true))
-                    state.copy(results = merged, canLoadMore = hasNextPage,
+                    state.copy(results = withItems + withoutItems, canLoadMore = hasNextPage,
                         page = if (next.failure != null && page > 1) page - 1 else page)
                 }
             }
@@ -352,8 +438,15 @@ class SearchViewModel(
         }
     }
 
-    fun detail(site: Site, title: Title) {
+    fun openTitle(site: Site, title: Title) {
         val source = session?.client ?: return
+        if (title.isFolder) {
+            closeDetail()
+            val folder = FolderPage(site, title)
+            mutableState.update { it.copy(folders = it.folders + folder) }
+            loadFolderPage(source, folder)
+            return
+        }
         detailJob?.cancel()
         mutableState.update { it.copy(selection = null, detailBusy = true, message = null) }
         detailJob = scope.launch {
@@ -368,6 +461,41 @@ class SearchViewModel(
                 mutableState.update { it.copy(detailBusy = false, message = failure.message ?: "详情加载失败") }
             }
         }
+    }
+
+    fun loadMoreFolder() {
+        val client = session?.client ?: return
+        val current = state.value
+        val folder = current.folders.lastOrNull() ?: return
+        if (!current.folderBusy && (folder.category.page == 0 || folder.category.canLoadMore)) {
+            loadFolderPage(client, folder)
+        }
+    }
+
+    private fun loadFolderPage(client: SpiderSourceClient, folder: FolderPage) {
+        folderJob?.cancel()
+        mutableState.update { it.copy(folderBusy = true, folderError = null) }
+        folderJob = scope.launch {
+            try {
+                val category = fetchCategoryPage(client, folder.site, folder.category)
+                mutableState.update { it.copy(folders = it.folders.dropLast(1) + folder.copy(category = category), folderBusy = false) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                ensureActive()
+                mutableState.update { it.copy(folderBusy = false, folderError = failure.message ?: "目录加载失败") }
+            }
+        }
+    }
+
+    fun closeFolder() {
+        folderJob?.cancel()
+        mutableState.update { it.copy(folders = it.folders.dropLast(1), folderBusy = false, folderError = null, message = null) }
+    }
+
+    fun closeFolders() {
+        folderJob?.cancel()
+        mutableState.update { it.copy(folders = emptyList(), folderBusy = false, folderError = null) }
     }
 
     fun closeDetail() {

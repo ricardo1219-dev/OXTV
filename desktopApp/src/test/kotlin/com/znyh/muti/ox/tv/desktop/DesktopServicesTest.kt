@@ -34,6 +34,44 @@ import kotlin.test.assertSame
 
 class DesktopServicesTest {
     @Test
+    fun importsImageWrappedSubscriptionWithComments() = runBlocking {
+        val root = Files.createTempDirectory("oxtv-wrapped-subscription").toFile()
+        val settings = Preferences.userRoot().node("/oxtv-test/${UUID.randomUUID()}")
+        val upstream = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val base = "http://127.0.0.1:${upstream.address.port}"
+        val config = """
+            {
+              // Compatibility with published subscription files
+              "sites": [{"key":"local","name":"样本","type":1,"api":"./api?data=//keep"}]
+            }
+        """.trimIndent()
+        val encoded = Base64.getEncoder().encodeToString(config.encodeToByteArray())
+        val imagePrefix = byteArrayOf(0xff.toByte(), 0xd8.toByte(), 0x7b, 0xff.toByte(), 0xd9.toByte())
+        val body = imagePrefix + ("1234aBCD**\r\n" + encoded.chunked(64).joinToString("\r\n")).encodeToByteArray()
+        upstream.createContext("/tv") { exchange ->
+            exchange.use {
+                it.responseHeaders.set("Content-Type", "image/x-ms-bmp")
+                it.sendResponseHeaders(200, body.size.toLong())
+                it.responseBody.write(body)
+            }
+        }
+        upstream.start()
+        try {
+            val source = ImportInput.Url("$base/tv")
+            DesktopServices(root, settings).use { services ->
+                val imported = services.import(source).subscription
+                assertEquals("$base/tv", imported.baseUrl)
+                assertEquals("$base/api?data=//keep", imported.sites.single().api)
+                assertEquals(source, services.savedSubscriptions().active?.input)
+            }
+        } finally {
+            upstream.stop(0)
+            settings.removeNode()
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
     fun restoresPastedAndLocalSubscriptionsAndReloadsTheOriginalFile() = runBlocking {
         val root = Files.createTempDirectory("oxtv-subscriptions").toFile()
         val settings = Preferences.userRoot().node("/oxtv-test/${UUID.randomUUID()}")

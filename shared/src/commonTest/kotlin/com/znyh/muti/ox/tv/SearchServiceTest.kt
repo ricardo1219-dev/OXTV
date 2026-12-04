@@ -32,6 +32,99 @@ import kotlin.test.assertTrue
 
 class SearchServiceTest {
     @Test
+    fun opensSpiderFolderWithCategoryContent(): Unit = runBlocking {
+        val subscription = SubscriptionParser.parse(
+            """{"sites":[{"key":"seed","type":3,"api":"csp_SeedhubGuard"}]}""",
+        )
+        val folderId = "https://example.test/collection?ref=a%2Fb#目录"
+        val nestedId = "subfolder"
+        val titleId = """{"vod_id":"episode%2F01#原画"}"""
+        val calls = mutableListOf<SpiderCall>()
+        val runtime = object : SpiderRuntime {
+            override suspend fun call(site: Site, operation: SpiderCall): String {
+                calls += operation
+                return when (operation) {
+                    is SpiderCall.Search -> """{"list":[{"vod_id":"$folderId","vod_name":"片单","vod_tag":"folder"}]}"""
+                    SpiderCall.Category(folderId, 1, emptyMap()) -> """{"pagecount":2,"list":[
+                        {"vod_id":"$nestedId","vod_name":"子目录","cate":{}}]}"""
+                    SpiderCall.Category(folderId, 2, emptyMap()) -> """{"pagecount":2,"list":[
+                        {"vod_id":"other","vod_name":"另一个影片"}]}"""
+                    SpiderCall.Category(nestedId, 1, emptyMap()) -> """{"pagecount":1,"list":[
+                        {"vod_id":"{\"vod_id\":\"episode%2F01#原画\"}","vod_name":"影片"}]}"""
+                    SpiderCall.Detail(listOf(titleId)) -> """{"list":[
+                        {"vod_id":"movie","vod_name":"影片","vod_play_from":"网盘","vod_play_url":"第1集\u0024stream"}]}"""
+                    else -> error("Unexpected operation: $operation")
+                }
+            }
+        }
+        val model = SearchViewModel(this, { SearchSession(subscription, SpiderSourceClient(runtime)) })
+        withTimeout(3_000) {
+            model.importSubscription(ImportInput.Text("fixture"))
+            val site = model.state.first { it.imported }.sites.single()
+            model.search("电影", site.key, quick = false)
+            val folder = model.state.first { it.results.isNotEmpty() }.results.single().catalog!!.items.single()
+            model.openTitle(site, folder)
+            val firstPage = assertNotNull(model.state.first { !it.folderBusy }.folders.last().category.catalog)
+            assertEquals(SpiderCall.Category(folderId, 1, emptyMap()), calls.last())
+            val nested = firstPage.items.single()
+
+            model.loadMoreFolder()
+            val secondPage = model.state.first { !it.folderBusy }.folders.last().category
+            assertEquals(listOf(nestedId, "other"), secondPage.catalog?.items?.map(Title::id))
+
+            model.openTitle(site, nested)
+            val movie = model.state.first { !it.folderBusy }.folders.last().category.catalog!!.items.single()
+            model.openTitle(site, movie)
+            val detail = model.state.first { it.selection != null }.selection?.title
+            assertEquals(SpiderCall.Detail(listOf(titleId)), calls.last())
+            assertEquals("stream", detail?.lines?.single()?.episodes?.single()?.id)
+
+            model.closeDetail()
+            model.closeFolder()
+            assertEquals(secondPage, model.state.value.folders.single().category)
+            model.closeFolder()
+            assertTrue(model.state.value.folders.isEmpty())
+            assertEquals(folder, model.state.value.results.single().catalog?.items?.single())
+        }
+    }
+
+    @Test
+    fun opensTheFirstCategoryWithoutRecommendationsAndSupportsPagingAndSwitching(): Unit = runBlocking {
+        val subscription = SubscriptionParser.parse(
+            """{"sites":[{"key":"玩偶哥","type":3,"api":"csp_Test"}]}""",
+        )
+        val runtime = object : SpiderRuntime {
+            override suspend fun call(site: Site, operation: SpiderCall): String = when (operation) {
+                SpiderCall.Home -> """{"class":[{"type_id":"movie","type_name":"电影"},
+                    {"type_id":"tv","type_name":"剧集"}],"list":[]}"""
+                SpiderCall.Recommendations -> """{"list":[]}"""
+                SpiderCall.Category("movie", 1, emptyMap()) -> """{"pagecount":2,"list":[{"vod_id":"m1","vod_name":"影片一"}]}"""
+                SpiderCall.Category("movie", 2, emptyMap()) -> """{"pagecount":2,"list":[
+                    {"vod_id":"m1","vod_name":"重复"},{"vod_id":"m2","vod_name":"影片二"}]}"""
+                SpiderCall.Category("tv", 1, emptyMap()) -> """{"pagecount":1,"list":[{"vod_id":"tv1","vod_name":"剧集一"}]}"""
+                else -> error("Unexpected call: $operation")
+            }
+        }
+        val model = SearchViewModel(this, { SearchSession(subscription, SpiderSourceClient(runtime)) })
+        withTimeout(2_000) {
+            model.importSubscription(ImportInput.Text("fixture"))
+            model.loadHome(model.state.first { it.imported }.sites.single())
+            val first = checkNotNull(model.state.first { !it.homeBusy && it.homeCategory?.page == 1 }.homeCategory)
+            assertEquals("movie", first.id)
+            assertTrue(first.canLoadMore)
+
+            model.loadMoreHomeCategory()
+            val next = checkNotNull(model.state.first { !it.homeBusy && it.homeCategory?.page == 2 }.homeCategory)
+            assertEquals(listOf("m1", "m2"), next.catalog?.items?.map { it.id })
+            assertFalse(next.canLoadMore)
+
+            model.selectHomeCategory("tv")
+            val tv = checkNotNull(model.state.first { !it.homeBusy && it.homeCategory?.id == "tv" }.homeCategory)
+            assertEquals("tv1", tv.catalog?.items?.single()?.id)
+        }
+    }
+
+    @Test
     fun appliesSiteVisibilitySearchAndHomePreferencesForTheActiveSubscription(): Unit = runBlocking {
         val subscription = SubscriptionParser.parse(
             """{"sites":[{"key":"one","type":3,"api":"csp_Test"},
@@ -180,7 +273,7 @@ class SearchServiceTest {
         withTimeout(2_000) {
             model.importSubscription(ImportInput.Text("fixture"))
             model.state.first { it.imported }
-            model.detail(subscription.sites.single(), Title("movie", "电影", "", "", listOf(line)))
+            model.openTitle(subscription.sites.single(), Title("movie", "电影", "", "", listOf(line)))
             model.state.first { it.selection != null }
             model.play(line, 0)
             val first = checkNotNull(model.state.first { it.playback != null }.playback)
@@ -235,7 +328,7 @@ class SearchServiceTest {
         withTimeout(2_000) {
             model.importSubscription(ImportInput.Text("fixture"))
             model.state.first { it.imported }
-            model.detail(subscription.sites.single(), Title("movie", "电影", "", "", listOf(line)))
+            model.openTitle(subscription.sites.single(), Title("movie", "电影", "", "", listOf(line)))
             model.state.first { it.selection != null }
 
             model.play(line, 0)

@@ -22,7 +22,7 @@ class HttpSiteClient(
     private val extensions = mutableMapOf<String, String>()
     private val extensionLock = Mutex()
 
-    suspend fun home(site: Site): Catalog {
+    suspend fun home(site: Site, fallbackToCategory: Boolean = true): Catalog {
         val home = if (site.protocol == SiteProtocol.EXTENDED_HTTP) {
             catalog(site, call(site, mapOf("filter" to "true")))
         } else {
@@ -30,7 +30,7 @@ class HttpSiteClient(
         }
         val byName = home.categories.associateBy(Category::name)
         val categories = site.categories.mapNotNull(byName::get).ifEmpty { home.categories }
-        val visible = if (home.items.isEmpty() && categories.isNotEmpty()) {
+        val visible = if (fallbackToCategory && home.items.isEmpty() && categories.isNotEmpty()) {
             category(site, categories.first().id, 1, emptyMap())
         } else {
             home

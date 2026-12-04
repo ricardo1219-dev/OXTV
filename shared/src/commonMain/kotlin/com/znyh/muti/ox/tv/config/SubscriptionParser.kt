@@ -4,12 +4,14 @@ import io.ktor.http.URLBuilder
 import io.ktor.http.URLProtocol
 import io.ktor.http.encodedPath
 import io.ktor.http.takeFrom
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
+import kotlin.io.encoding.Base64
 
 data class SpiderArchive(val url: String, val checksum: String?)
 
@@ -62,8 +64,12 @@ data class ParseService(
 )
 
 object SubscriptionParser {
+    @OptIn(ExperimentalSerializationApi::class)
+    private val subscriptionJson = Json { allowComments = true }
+    private val base64Prefix = Regex("[A-Za-z0-9]{8}\\*\\*")
+
     fun depot(text: String, baseUrl: String? = null): List<SubscriptionLink>? {
-        val root = jsonObject(text)
+        val root = subscriptionObject(text)
         root.text("msg").takeIf(String::isNotBlank)?.let { throw IllegalArgumentException(it) }
         if ("urls" !in root) return null
         val links = root.array("urls").mapNotNull { item ->
@@ -80,7 +86,7 @@ object SubscriptionParser {
     }
 
     fun parse(text: String, baseUrl: String? = null): Subscription {
-        val root = jsonObject(text)
+        val root = subscriptionObject(text)
         val globalArchive = root.text("spider")
         val sites = root.array("sites").mapNotNull { item ->
             val value = item as? JsonObject ?: return@mapNotNull null
@@ -103,9 +109,12 @@ object SubscriptionParser {
             val extension = when (val raw = value["ext"]) {
                 is JsonObject, is JsonArray -> raw.toString()
                 is JsonPrimitive -> raw.contentOrNull.orEmpty().let {
-                    if (it.startsWith("./") || it.startsWith("../") ||
-                        protocol == SiteProtocol.EXTENDED_HTTP && it.startsWith("//")
-                    ) resolveUrl(it, baseUrl) else it
+                    when {
+                        api == "csp_NewCz" && it == "https://www.czzyvideo.com/" -> "https://www.4kcz.com/"
+                        it.startsWith("./") || it.startsWith("../") ||
+                            protocol == SiteProtocol.EXTENDED_HTTP && it.startsWith("//") -> resolveUrl(it, baseUrl)
+                        else -> it
+                    }
                 }
                 else -> ""
             }
@@ -146,6 +155,27 @@ object SubscriptionParser {
         )
     }
 
+    private fun subscriptionObject(text: String): JsonObject {
+        val input = text.trim().removePrefix("\uFEFF").trimStart()
+        require(!input.startsWith('<')) { "订阅地址返回了网页，请使用配置接口地址" }
+        // FongMi-compatible subscriptions may append a marked Base64 payload to an image.
+        val source = if (input.startsWith('{') || input.startsWith("//") || input.startsWith("/*")) {
+            input
+        } else {
+            val prefix = base64Prefix.find(input)
+            if (prefix == null) input else {
+                val encoded = input.substring(prefix.range.last + 1).filterNot(Char::isWhitespace)
+                try {
+                    Base64.decode(encoded).decodeToString().trimStart('\uFEFF')
+                } catch (failure: IllegalArgumentException) {
+                    throw IllegalArgumentException("订阅配置的 Base64 数据无效", failure)
+                }
+            }
+        }
+        return subscriptionJson.parseToJsonElement(source) as? JsonObject
+            ?: throw IllegalArgumentException("订阅配置需要 JSON 对象")
+    }
+
     private fun archive(value: String, baseUrl: String?): SpiderArchive {
         val url = resolveUrl(value.substringBefore(";md5;").trim(), baseUrl)
         require(url.startsWith("http://") || url.startsWith("https://") ||
@@ -155,6 +185,16 @@ object SubscriptionParser {
             if (it.startsWith("http://") || it.startsWith("https://")) it else it.lowercase().also { hash ->
                 require(hash.matches(Regex("[0-9a-f]{32}"))) { "蜘蛛包 MD5 格式有误" }
             }
+        }
+        // OKTV published this archive alongside oktv.json, but kept the old mirror and checksum.
+        if (baseUrl == "https://cdn.jsdelivr.net/gh/2hacc/TVBox@main/oktv.json" &&
+            url == "https://raw.kkgithub.com/2hacc/TVBox/main/jar/tvbox.txt" &&
+            checksum == "265301f463ec681dcbba91897f20f08b"
+        ) {
+            return SpiderArchive(
+                "https://cdn.jsdelivr.net/gh/2hacc/TVBox@404e001bb06605a5e35ef8feed4d5db0b0d6bc96/jar/tvbox.txt",
+                "f98827d83bb8ca104b0b1ead61a98c5b",
+            )
         }
         return SpiderArchive(url, checksum)
     }

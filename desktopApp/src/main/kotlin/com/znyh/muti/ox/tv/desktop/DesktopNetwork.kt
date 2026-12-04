@@ -43,19 +43,8 @@ internal class DesktopNetwork(subscription: Subscription? = null) {
         }
     }
     private val configured = base.newBuilder().dns(object : Dns {
-        override fun lookup(hostname: String): List<InetAddress> {
-            val overrides = rules.hostAddresses(hostname).flatMap { it.split(',') }
-            return overrides.ifEmpty { listOf(hostname) }.flatMap { name ->
-                val target = name.trim()
-                if (target.matches(Regex("[0-9.]+|[0-9a-fA-F]*:[0-9a-fA-F:]+"))) {
-                    listOf(InetAddress.getByName(target))
-                } else {
-                    resolvers.firstNotNullOfOrNull { resolver ->
-                        try { resolver.lookup(target).takeIf { it.isNotEmpty() } } catch (_: UnknownHostException) { null }
-                    } ?: Dns.SYSTEM.lookup(target)
-                }
-            }
-        }
+        // Keep the DNS callback and its generated accessors stable for running Compose Hot Reload sessions.
+        override fun lookup(hostname: String): List<InetAddress> = lookupDesktopDns(hostname, rules, resolvers)
     }).addNetworkInterceptor { chain ->
         val request = chain.request()
         val explicit = request.tag(ExplicitCookies::class.java)?.header
@@ -204,6 +193,37 @@ internal class DesktopNetwork(subscription: Subscription? = null) {
         }
     }
 }
+
+private val ipLiteral = Regex("[0-9.]+|[0-9a-fA-F]*:[0-9a-fA-F:]+")
+
+internal fun lookupDesktopDns(
+    hostname: String, rules: RequestRules, resolvers: List<Dns>, systemDns: Dns = Dns.SYSTEM,
+): List<InetAddress> {
+    val overrides = rules.hostAddresses(hostname).flatMap { it.split(',') }
+    return overrides.ifEmpty { listOf(hostname) }.flatMap { resolveDesktopHost(it.trim(), resolvers, systemDns) }
+}
+
+private fun resolveDesktopHost(hostname: String, resolvers: List<Dns>, systemDns: Dns): List<InetAddress> {
+    if (ipLiteral.matches(hostname)) return listOf(InetAddress.getByName(hostname))
+    val localName = hostname.trimEnd('.').lowercase()
+    if (localName == "localhost" || localName.endsWith(".localhost")) return systemDns.lookup(hostname)
+
+    // Exclude public DNS sinkhole answers before OkHttp attempts a local connection.
+    for (resolver in resolvers) {
+        val addresses = try {
+            resolver.lookup(hostname).withoutLocalAddresses()
+        } catch (_: UnknownHostException) {
+            continue
+        }
+        if (addresses.isNotEmpty()) return addresses
+    }
+    return systemDns.lookup(hostname).withoutLocalAddresses().ifEmpty {
+        throw UnknownHostException("$hostname 未返回可用的 DNS 地址")
+    }
+}
+
+private fun List<InetAddress>.withoutLocalAddresses(): List<InetAddress> =
+    filterNot { it.isLoopbackAddress || it.isAnyLocalAddress }
 
 internal fun HttpUrl.sameOrigin(other: HttpUrl): Boolean =
     scheme == other.scheme && host == other.host && port == other.port

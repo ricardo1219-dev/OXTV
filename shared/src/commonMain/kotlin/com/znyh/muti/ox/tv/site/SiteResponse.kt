@@ -22,7 +22,10 @@ data class Title(
     val posterUrl: String = "",
     val remarks: String = "",
     val type: String = "",
-)
+    val isFolder: Boolean = false,
+) {
+    internal val catalogKey: String get() = if (id.isBlank()) "name:$name" else "id:$id"
+}
 data class Category(
     val id: String,
     val name: String,
@@ -44,13 +47,18 @@ data class MediaRequest(
 )
 
 object SiteResponse {
-    fun catalog(payload: String, cms: Boolean = false): Catalog {
-        if (payload.isBlank() || payload.trim() == "null") return Catalog(emptyList(), null)
-        val root = jsonObject(payload)
+    fun catalog(payload: String, cms: Boolean = false, allowTitlesWithoutId: Boolean = false): Catalog =
+        catalog(catalogObject(payload), cms, allowTitlesWithoutId)
+
+    internal fun catalogObject(payload: String): JsonObject? =
+        if (payload.isBlank() || payload.trim() == "null") null else jsonObject(payload)
+
+    internal fun catalog(root: JsonObject?, cms: Boolean = false, allowTitlesWithoutId: Boolean = false): Catalog {
+        if (root == null) return Catalog(emptyList(), null)
         root.checkError(cms)
         val filters = root["filters"] as? JsonObject
         return Catalog(
-            root.array("list").mapNotNull { (it as? JsonObject)?.let(::title) },
+            root.array("list").filterIsInstance<JsonObject>().mapNotNull { title(it, allowTitlesWithoutId) },
             root.text("pagecount").toIntOrNull(),
             root.array("class").mapNotNull { value ->
                 val category = value as? JsonObject ?: return@mapNotNull null
@@ -75,11 +83,13 @@ object SiteResponse {
 
     fun playback(payload: String, flag: String = "", parseFlags: List<String> = emptyList()): MediaRequest {
         val raw = payload.trim()
-        if (raw.startsWith("http://") || raw.startsWith("https://")) return MediaRequest(raw)
+        fun isAddress(url: String) = url.isHttpUrl() || url.startsWith("proxy://")
+        if (isAddress(raw)) return MediaRequest(raw)
         val root = jsonObject(raw)
         root.checkError()
         val prefix = root.text("playUrl")
-        fun mediaUrl(url: String) = if (prefix.startsWith("http") && !url.startsWith(prefix)) prefix + url else url
+        fun mediaUrl(url: String) =
+            if (prefix.startsWith("http") && !url.startsWith(prefix) && !url.startsWith("proxy://")) prefix + url else url
         fun qualities(items: List<JsonElement>): List<Quality> = items
             .mapNotNull { it as? JsonObject }.mapNotNull { item ->
                 item.text("v").takeIf(String::isNotBlank)?.let { Quality(item.text("n"), mediaUrl(it)) }
@@ -90,9 +100,9 @@ object SiteResponse {
             is JsonArray -> qualities(address).ifEmpty {
                 val entries = address.map { (it as? JsonPrimitive)?.contentOrNull.orEmpty() }
                 entries.mapIndexedNotNull { index, value ->
-                    val name = entries.getOrNull(index - 1)?.takeUnless { it.isHttpUrl() }
+                    val name = entries.getOrNull(index - 1)?.takeUnless(::isAddress)
                     val relative = index % 2 == 1 && name != null && value.isNotBlank() && prefix.isHttpUrl()
-                    if (value.isHttpUrl() || relative) Quality(name.orEmpty(), mediaUrl(value)) else null
+                    if (isAddress(value) || relative) Quality(name.orEmpty(), mediaUrl(value)) else null
                 }
             }
             else -> emptyList()
@@ -122,9 +132,11 @@ object SiteResponse {
         )
     }
 
-    private fun title(item: JsonObject): Title? {
+    private fun title(item: JsonObject, allowWithoutId: Boolean): Title? {
         val id = item.text("vod_id")
-        if (id.isBlank()) return null
+        val name = item.text("vod_name")
+        val isFolder = item.text("vod_tag") == "folder" || item["cate"] is JsonObject
+        if (id.isBlank() && (isFolder || !allowWithoutId || name.isBlank())) return null
         val lines = item.array("vodFlags").mapNotNull { value ->
             val flag = value as? JsonObject ?: return@mapNotNull null
             val structuredEpisodes = flag.array("episodes").mapIndexedNotNull { index, value ->
@@ -140,8 +152,8 @@ object SiteResponse {
             }
         }
         val poster = item.text("vod_pic").trim().ifEmpty { item.text("pic").trim() }
-        return Title(id, item.text("vod_name"), item.text("vod_content"), item.text("vod_year"), lines,
-            posterUrl = poster, remarks = item.text("vod_remarks"), type = item.text("type_name"))
+        return Title(id, name, item.text("vod_content"), item.text("vod_year"), lines,
+            posterUrl = poster, remarks = item.text("vod_remarks"), type = item.text("type_name"), isFolder = isFolder)
     }
 
     internal fun episodes(stream: String): List<Episode> = stream.split('#').filter(String::isNotBlank)

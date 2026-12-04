@@ -48,7 +48,7 @@ class PlaybackHistoryTest {
             val first = model()
             first.importSubscription(ImportInput.Text("fixture"))
             first.state.first { it.imported }
-            first.detail(site, Title("film", "电影", "", "", emptyList()))
+            first.openTitle(site, Title("film", "电影", "", "", emptyList()))
             val title = checkNotNull(first.state.first { it.selection != null }.selection).title
             first.play(title.lines.single(), 0)
             val playing = checkNotNull(first.state.first { it.playback != null }.playback)

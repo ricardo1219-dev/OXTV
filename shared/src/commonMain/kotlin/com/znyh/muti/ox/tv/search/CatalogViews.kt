@@ -31,6 +31,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -86,13 +87,36 @@ internal fun CatalogGrid(
                         color = if (result.failure == null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error)
                 }
             }
-            items(titles, key = { "title:${result.site.key.length}:${result.site.key}${it.id}" }) { title ->
+            items(titles, key = { "title:${result.site.key.length}:${result.site.key}${it.catalogKey}" }) { title ->
                 PosterCard(title) { onSelect(result.site, title) }
             }
         }
         if (loadMore != null) item(span = { GridItemSpan(maxLineSpan) }) {
             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { TextButton(loadMore) { Text("加载下一页") } }
         }
+    }
+}
+
+@Composable
+internal fun FolderContent(
+    folder: FolderPage, busy: Boolean, error: String?, onBack: () -> Unit, loadMore: () -> Unit,
+    onSelect: (Site, Title) -> Unit,
+) {
+    Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+        FilledTonalIconButton(onBack, Modifier.semantics { contentDescription = "返回上一级" }) { OxIcon(OxGlyph.Back) }
+        Text(folder.title.name.ifBlank { "目录" }, style = MaterialTheme.typography.headlineMedium)
+    }
+    if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+    if (error != null) {
+        Text(error, color = MaterialTheme.colorScheme.error)
+        TextButton(loadMore) { Text("重试") }
+    }
+    val catalog = folder.category.catalog
+    if (catalog != null && catalog.items.isNotEmpty()) {
+        CatalogGrid(listOf(SiteSearchResult(folder.site, catalog)), onSelect, Modifier.fillMaxSize(), headings = false,
+            loadMore = loadMore.takeIf { folder.category.canLoadMore && !busy && error == null })
+    } else if (!busy && error == null) {
+        Text("目录暂无内容", color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
@@ -106,11 +130,12 @@ private fun PosterCard(title: Title, open: () -> Unit) {
         Box(Modifier.fillMaxWidth().aspectRatio(2f / 3f).clip(shape)
             .border(1.dp, if (hovered) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant, shape)) {
             Poster(title.posterUrl, Modifier.fillMaxSize())
-            if (title.remarks.isNotBlank()) {
+            val remarks = title.remarks.ifBlank { if (title.isFolder) "目录" else "" }
+            if (remarks.isNotBlank()) {
                 Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(
                     Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.82f))),
                 ).padding(start = 10.dp, end = 10.dp, top = 16.dp, bottom = 8.dp)) {
-                    Text(title.remarks, color = Color.White, style = MaterialTheme.typography.labelMedium,
+                    Text(remarks, color = Color.White, style = MaterialTheme.typography.labelMedium,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }

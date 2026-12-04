@@ -4,6 +4,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import com.google.gson.Gson
 import com.znyh.muti.ox.tv.config.NodeConfig
 import com.znyh.muti.ox.tv.config.Site
+import com.znyh.muti.ox.tv.config.SiteProtocol
 import com.znyh.muti.ox.tv.config.Subscription
 import com.znyh.muti.ox.tv.config.SubscriptionParser
 import com.znyh.muti.ox.tv.desktop.nodejs.DesktopNodeRuntime
@@ -77,15 +78,18 @@ internal class DesktopServices(
 
         init {
             relay.archiveProxy = runtime::proxyArchive
-            relay.proxy = { siteKey, parameters ->
-                subscription?.sites?.firstOrNull { it.key == siteKey }?.let { site ->
-                    when {
-                        site.isNode -> if (parameters["do"] == "node") requireNode().proxy(site, parameters) else null
-                        site.isQuickJs -> if (parameters["do"] == "js") quickJs.proxy(site, parameters) else null
-                        site.isPython -> if (parameters["do"] == "py") python.proxy(site, parameters) else null
-                        else -> runtime.proxy(site, parameters)
-                    }
-                }
+            relay.proxy = { siteKey, parameters -> proxy(siteKey, parameters, false) }
+            relay.siteProxy = { siteKey, parameters -> proxy(siteKey, parameters, true) }
+        }
+
+        private fun proxy(siteKey: String, parameters: Map<String, String>, siteScoped: Boolean): Array<Any>? {
+            val site = subscription?.sites?.firstOrNull { it.key == siteKey } ?: return null
+            return when {
+                site.isNode -> if (parameters["do"] == "node") requireNode().proxy(site, parameters) else null
+                site.isQuickJs -> if (parameters["do"] == "js") quickJs.proxy(site, parameters) else null
+                site.isPython -> if (parameters["do"] == "py") python.proxy(site, parameters) else null
+                siteScoped -> runtime.proxySite(site, parameters)
+                else -> runtime.proxy(site, parameters)
             }
         }
 
@@ -297,8 +301,11 @@ internal class DesktopServices(
             else -> null
         }
         fun proxyUrl(value: String): String {
-            if (site == null || proxyAction == null || !value.startsWith("proxy://")) return value
+            if (site == null || !value.startsWith("proxy://")) return value
             val query = value.removePrefix("proxy://").removePrefix("?")
+            if (proxyAction == null) {
+                return if (site.protocol == SiteProtocol.CATVOD) session.relay.catVodProxyUrl(site.key, query) else value
+            }
             return session.relay.legacyProxyUrl(site.key).toHttpUrl().newBuilder().encodedQuery(query)
                 .setQueryParameter("do", proxyAction).build().toString()
         }

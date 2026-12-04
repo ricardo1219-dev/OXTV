@@ -7,8 +7,11 @@ import com.znyh.muti.ox.tv.site.HttpSiteClient
 import com.znyh.muti.ox.tv.site.MediaRequest
 import com.znyh.muti.ox.tv.site.SiteResponse
 import com.znyh.muti.ox.tv.site.Title
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonArray
+import kotlin.time.TimeSource
 
 sealed interface SpiderCall {
     data object Home : SpiderCall
@@ -28,20 +31,56 @@ class SpiderSourceClient(
     private val runtime: SpiderRuntime,
     private val http: HttpSiteClient? = null,
 ) {
-    suspend fun home(site: Site): Catalog = withContext(Dispatchers.Default) {
-        httpFor(site)?.let { return@withContext it.home(site) }
-        val home = SiteResponse.catalog(runtime.call(site, SpiderCall.Home))
-        val recommended = SiteResponse.catalog(runtime.call(site, SpiderCall.Recommendations))
-        home.copy(items = recommended.items.ifEmpty { home.items }.distinctBy(Title::id))
+    suspend fun home(site: Site, fallbackToCategory: Boolean = true): Catalog = withContext(Dispatchers.Default) {
+        httpFor(site)?.let { return@withContext it.home(site, fallbackToCategory) }
+        val home = homeCatalog(site, SpiderCall.Home)
+        val recommended = homeCatalog(site, SpiderCall.Recommendations)
+        home.copy(items = recommended.items.ifEmpty { home.items }.distinctBy(Title::catalogKey))
+    }
+
+    private suspend fun homeCatalog(site: Site, operation: SpiderCall): Catalog {
+        val method = when (operation) {
+            SpiderCall.Home -> "homeContent"
+            SpiderCall.Recommendations -> "homeVideoContent"
+            is SpiderCall.Category -> "categoryContent page=${operation.page}"
+            else -> error("不支持的首页调用")
+        }
+        val context = "site=${site.key.lineSequence().first().take(80)} method=$method"
+        val started = TimeSource.Monotonic.markNow()
+        println("[OXTV.Home] call $context")
+        var responseChars: Int? = null
+        try {
+            val payload = runtime.call(site, operation)
+            responseChars = payload.length
+            val response = SiteResponse.catalogObject(payload)
+            val catalog = SiteResponse.catalog(response, allowTitlesWithoutId = operation !is SpiderCall.Category)
+            val list = response?.get("list")
+            val entries = when (list) {
+                is JsonArray -> list.size.toString()
+                null -> "missing"
+                else -> "not-array"
+            }
+            println("[OXTV.Home] result $context responseChars=$responseChars listEntries=$entries " +
+                "items=${catalog.items.size} categories=${catalog.categories.size} elapsedMs=${started.elapsedNow().inWholeMilliseconds}")
+            return catalog
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            val phase = if (responseChars == null) "call" else "parse"
+            println("[OXTV.Home] failed $context phase=$phase responseChars=${responseChars ?: "-"} " +
+                "error=${failure::class.simpleName} elapsedMs=${started.elapsedNow().inWholeMilliseconds}")
+            throw failure
+        }
     }
 
     suspend fun search(site: Site, keyword: String, quick: Boolean, page: Int): Catalog =
         httpFor(site)?.search(site, keyword, quick, page)
             ?: SiteResponse.catalog(runtime.call(site, SpiderCall.Search(keyword, quick, page)))
 
-    suspend fun category(site: Site, id: String, page: Int, filters: Map<String, String>): Catalog =
+    suspend fun category(site: Site, id: String, page: Int, filters: Map<String, String>): Catalog = withContext(Dispatchers.Default) {
         httpFor(site)?.category(site, id, page, filters)
-            ?: SiteResponse.catalog(runtime.call(site, SpiderCall.Category(id, page, filters)))
+            ?: homeCatalog(site, SpiderCall.Category(id, page, filters))
+    }
 
     suspend fun detail(site: Site, id: String): Title =
         httpFor(site)?.detail(site, id)

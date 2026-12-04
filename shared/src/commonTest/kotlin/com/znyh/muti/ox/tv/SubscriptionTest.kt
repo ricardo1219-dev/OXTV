@@ -1,10 +1,15 @@
 package com.znyh.muti.ox.tv
 
+import com.znyh.muti.ox.tv.config.Site
 import com.znyh.muti.ox.tv.config.SiteProtocol
+import com.znyh.muti.ox.tv.config.SpiderArchive
 import com.znyh.muti.ox.tv.config.SubscriptionParser
 import com.znyh.muti.ox.tv.site.HttpSiteClient
 import com.znyh.muti.ox.tv.site.SiteHttpResponse
 import com.znyh.muti.ox.tv.site.SiteResponse
+import com.znyh.muti.ox.tv.spider.SpiderCall
+import com.znyh.muti.ox.tv.spider.SpiderRuntime
+import com.znyh.muti.ox.tv.spider.SpiderSourceClient
 import com.znyh.muti.ox.tv.subtitle.Subtitle
 import com.znyh.muti.ox.tv.subtitle.matchingSubtitleNames
 import com.znyh.muti.ox.tv.subtitle.preferredSubtitleIndex
@@ -17,6 +22,36 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class SubscriptionTest {
+    @Test
+    fun spiderHomeKeepsNamedCardsWithoutVodIds(): Unit = runBlocking {
+        val site = SubscriptionParser.parse("""{"sites":[{"key":"home","type":3,"api":"csp_Fixture"}]}""").sites.single()
+        val payload = """{"list":[{"vod_name":"甲","vod_pic":"https://example.test/a.jpg","vod_remarks":"8.7"},
+            {"vod_name":"乙"},{"vod_name":"甲"},{}]}"""
+        val client = SpiderSourceClient(object : SpiderRuntime {
+            override suspend fun call(site: Site, operation: SpiderCall) =
+                if (operation == SpiderCall.Recommendations) "" else payload
+        })
+
+        val items = client.home(site).items
+        assertEquals(listOf("甲", "乙"), items.map { it.name })
+        assertEquals("https://example.test/a.jpg", items.first().posterUrl)
+        assertEquals("8.7", items.first().remarks)
+        assertTrue(items.all { it.id.isEmpty() })
+        assertTrue(client.search(site, "甲", false, 1).items.isEmpty())
+    }
+
+    @Test
+    fun keepsCatVodProxyAddressesAndTheirPlaybackHeaders() {
+        val proxy = "proxy://do=custom&siteKey=fixture&id=a%2Bb"
+        assertEquals(proxy, SiteResponse.playback(proxy).url)
+        val response = SiteResponse.playback(
+            """{"playUrl":"https://example.test/","url":["原画","$proxy"],"header":{"Cookie":"auth=fixture"}}""",
+        )
+        assertEquals(proxy, response.url)
+        assertEquals("原画", response.qualities.single().name)
+        assertEquals(mapOf("Cookie" to "auth=fixture"), response.headers)
+    }
+
     @Test
     fun readsFongMiSubtitlesAndHonorsSelectionFlags() {
         val request = SiteResponse.playback(
@@ -158,6 +193,38 @@ class SubscriptionTest {
         assertEquals("""{"region":"SG"}""", site.extension)
         assertEquals("https://media.example/", site.headers["Referer"])
         assertEquals(false, site.quickSearch)
+    }
+
+    @Test
+    fun replacesTheRetiredNewCzHomepageAndKeepsCustomAddresses() {
+        val sites = SubscriptionParser.parse("""{"sites":[
+            {"key":"old","type":3,"api":"csp_NewCz","ext":"https://www.czzyvideo.com/"},
+            {"key":"custom","type":3,"api":"csp_NewCz","ext":"https://example.org/"},
+            {"key":"other","type":3,"api":"csp_Test","ext":"https://www.czzyvideo.com/"}
+        ]}""").sites
+        assertEquals(listOf("https://www.4kcz.com/", "https://example.org/", "https://www.czzyvideo.com/"),
+            sites.map { it.extension })
+    }
+
+    @Test
+    fun pinsOktvArchiveOnlyForTheKnownBrokenReference() {
+        val base = "https://cdn.jsdelivr.net/gh/2hacc/TVBox@main/oktv.json"
+        val mirror = "https://raw.kkgithub.com/2hacc/TVBox/main/jar/tvbox.txt"
+        val oldChecksum = "265301f463ec681dcbba91897f20f08b"
+        val config = """{"spider":"$mirror;md5;$oldChecksum","sites":[
+            {"key":"豆瓣","type":3,"api":"csp_DouDou"}
+        ]}"""
+        assertEquals(
+            SpiderArchive(
+                "https://cdn.jsdelivr.net/gh/2hacc/TVBox@404e001bb06605a5e35ef8feed4d5db0b0d6bc96/jar/tvbox.txt",
+                "f98827d83bb8ca104b0b1ead61a98c5b",
+            ),
+            SubscriptionParser.parse(config, base).sites.single().jar,
+        )
+        assertEquals(
+            SpiderArchive(mirror, oldChecksum),
+            SubscriptionParser.parse(config, "https://example.org/oktv.json").sites.single().jar,
+        )
     }
 
     @Test

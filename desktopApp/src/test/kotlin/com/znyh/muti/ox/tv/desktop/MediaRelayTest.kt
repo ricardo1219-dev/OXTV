@@ -18,6 +18,30 @@ import kotlin.test.assertTrue
 
 class MediaRelayTest {
     @Test
+    fun preservesPlaybackHeadersAndParametersOnCatVodProxyUrls() {
+        val client = OkHttpClient()
+        MediaRelay(DesktopNetwork()).use { relay ->
+            relay.siteProxy = { site, params ->
+                val correct = site == "fixture" && params["do"] == "custom" &&
+                    params["id"] == "a+b" && params["cookie"] == "auth=fixture" &&
+                    params["referer"] == "https://fixture.test/page" && params["range"] == "bytes=1-2"
+                if (correct) arrayOf(206, "video/mp4", byteArrayOf(7, 8).inputStream())
+                else arrayOf(400, "text/plain", "unexpected proxy arguments".byteInputStream())
+            }
+            val alias = relay.catVodProxyUrl("origin", "do=custom&siteKey=fixture&id=a%2Bb")
+            val url = relay.open(MediaRequest(alias, mapOf(
+                "Cookie" to "auth=fixture", "Referer" to "https://fixture.test/page",
+            )), null)
+            assertFalse(url.contains("auth=fixture"))
+            assertFalse(url.contains("fixture.test"))
+            client.newCall(Request.Builder().url(url).header("Range", "bytes=1-2").build()).execute().use {
+                assertEquals(206, it.code)
+                assertEquals(listOf<Byte>(7, 8), it.body.bytes().toList())
+            }
+        }
+    }
+
+    @Test
     fun relaysDashTemplatesAndRangesWithSameOriginCredentials() {
         val upstream = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         val origin = "http://127.0.0.1:${upstream.address.port}"

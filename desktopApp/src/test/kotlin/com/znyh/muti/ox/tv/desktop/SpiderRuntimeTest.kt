@@ -1,8 +1,13 @@
 package com.znyh.muti.ox.tv.desktop
 
 import android.app.Application
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import android.preference.PreferenceManager
 import com.github.catvod.net.Net
 import com.github.catvod.crawler.Spider
+import com.googlecode.d2j.dex.writer.DexFileWriter
+import com.googlecode.d2j.smali.Smali
 import com.znyh.muti.ox.tv.config.SpiderArchive
 import com.znyh.muti.ox.tv.config.SubscriptionParser
 import com.znyh.muti.ox.tv.site.SiteResponse
@@ -25,6 +30,8 @@ import org.cef.browser.CefFrame
 import org.cef.handler.CefLoadHandlerAdapter
 import java.awt.Color
 import java.io.File
+import java.lang.reflect.InvocationTargetException
+import java.net.URLClassLoader
 import java.nio.file.Files
 import java.security.MessageDigest
 import java.util.HexFormat
@@ -33,10 +40,14 @@ import java.util.concurrent.TimeUnit
 import java.util.jar.JarEntry
 import java.util.jar.JarOutputStream
 import javax.imageio.ImageIO
+import javax.crypto.Cipher
+import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.SecretKeySpec
 import javax.swing.JFrame
 import javax.swing.SwingUtilities
 import javax.tools.ToolProvider
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
@@ -44,6 +55,166 @@ import kotlin.test.assertTrue
 import kotlin.time.measureTimedValue
 
 class SpiderRuntimeTest {
+    @Test
+    fun convertedDexSkipsAndroidPlayerControlsWithoutAnActivity() {
+        val root = Files.createTempDirectory("oxtv-dex-player-controls").toFile()
+        try {
+            val writer = DexFileWriter()
+            Smali.smaliFile("InitOrigin.smali", """
+                .class public Lcom/github/catvod/spider/InitOrigin;
+                .super Ljava/lang/Object;
+                .field public static activity:Landroid/app/Activity;
+
+                .method public static getActivity()Landroid/app/Activity;
+                    .locals 1
+                    sget-object v0, Lcom/github/catvod/spider/InitOrigin;->activity:Landroid/app/Activity;
+                    return-object v0
+                .end method
+            """.trimIndent(), writer)
+            Smali.smaliFile("ProxyOrigin.smali", """
+                .class public Lcom/github/catvod/spider/ProxyOrigin;
+                .super Ljava/lang/Object;
+                .field public static started:Z
+
+                .method public static getan()V
+                    .locals 2
+                    invoke-static {}, Lcom/github/catvod/spider/InitOrigin;->getActivity()Landroid/app/Activity;
+                    move-result-object v0
+                    const/4 v1, 0x1
+                    sput-boolean v1, Lcom/github/catvod/spider/ProxyOrigin;->started:Z
+                    invoke-virtual {v0}, Landroid/app/Activity;->getWindow()Landroid/view/Window;
+                    move-result-object v0
+                    invoke-virtual {v0}, Landroid/view/Window;->getDecorView()Landroid/view/View;
+                    return-void
+                .end method
+            """.trimIndent(), writer)
+            val dex = root.resolve("classes.dex").apply { writeBytes(writer.toByteArray()) }
+            val jar = root.resolve("converted.jar")
+            convertDex(dex, jar)
+            URLClassLoader(arrayOf(jar.toURI().toURL()), javaClass.classLoader).use { loader ->
+                val proxy = loader.loadClass("com.github.catvod.spider.ProxyOrigin")
+                val start = proxy.getMethod("getan")
+                val started = proxy.getField("started")
+                start.invoke(null)
+                assertEquals(false, started.getBoolean(null))
+                loader.loadClass("com.github.catvod.spider.InitOrigin").getField("activity").set(null, android.app.Activity())
+                start.invoke(null)
+                assertEquals(true, started.getBoolean(null))
+            }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun convertedDexUsesAndroidJsonAndCipherCompatibility() {
+        val root = Files.createTempDirectory("oxtv-dex-json").toFile()
+        try {
+            val writer = DexFileWriter()
+            Smali.smaliFile("RatingReader.smali", """
+                .class public final LRatingReader;
+                .super Ljava/lang/Object;
+
+                .method public static read(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
+                    .locals 1
+                    new-instance v0, Lorg/json/JSONObject;
+                    invoke-direct {v0, p0}, Lorg/json/JSONObject;-><init>(Ljava/lang/String;)V
+                    invoke-virtual {v0, p1}, Lorg/json/JSONObject;->getString(Ljava/lang/String;)Ljava/lang/String;
+                    move-result-object v0
+                    return-object v0
+                .end method
+
+                .method public static cipher(Ljava/lang/String;)Ljavax/crypto/Cipher;
+                    .locals 1
+                    invoke-static {p0}, Ljavax/crypto/Cipher;->getInstance(Ljava/lang/String;)Ljavax/crypto/Cipher;
+                    move-result-object v0
+                    return-object v0
+                .end method
+            """.trimIndent(), writer)
+            val dex = root.resolve("classes.dex").apply { writeBytes(writer.toByteArray()) }
+            val jar = root.resolve("converted.jar")
+            convertDex(dex, jar)
+            URLClassLoader(arrayOf(jar.toURI().toURL()), javaClass.classLoader).use { loader ->
+                val fixture = loader.loadClass("RatingReader")
+                val read = fixture.getMethod("read", String::class.java, String::class.java)
+                val json = """{"value":8.7,"title":"豆瓣"}"""
+                assertEquals("8.7", read.invoke(null, json, "value"))
+                assertEquals("豆瓣", read.invoke(null, json, "title"))
+                val failure = assertFailsWith<InvocationTargetException> { read.invoke(null, json, "missing") }
+                assertEquals("org.json.JSONException", failure.cause?.javaClass?.name)
+
+                val cipher = fixture.getMethod("cipher", String::class.java)
+                    .invoke(null, "AES/CBC/PKCS7Padding") as Cipher
+                val key = SecretKeySpec(ByteArray(16), "AES")
+                val iv = IvParameterSpec(ByteArray(16))
+                val plaintext = "fixture".encodeToByteArray()
+                cipher.init(Cipher.ENCRYPT_MODE, key, iv)
+                val expected = Cipher.getInstance("AES/CBC/PKCS5Padding").apply {
+                    init(Cipher.ENCRYPT_MODE, key, iv)
+                }
+                assertContentEquals(expected.doFinal(plaintext), cipher.doFinal(plaintext))
+            }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun nativeGuardReportsTheMissingLoaderOrSpider() {
+        val name = "com/github/catvod/spider/DexNative"
+        DesktopNativeBridge.requireNativeGuardResult(name, "getSpider", Any())
+        DesktopNativeBridge.requireNativeGuardResult(name, "anotherMethod", null)
+        val loader = assertFailsWith<IllegalStateException> { DesktopNativeBridge.requireNativeGuardResult(name, "getLoader", null) }
+        val spider = assertFailsWith<IllegalStateException> { DesktopNativeBridge.requireNativeGuardResult(name, "getSpider", null) }
+        assertTrue(loader.message.orEmpty().contains("DexNative.getLoader"))
+        assertTrue(spider.message.orEmpty().contains("DexNative.getSpider"))
+    }
+
+    @Test
+    fun defaultSharedPreferencesUseTheOwningContext() {
+        val root = Files.createTempDirectory("oxtv-default-prefs").toFile()
+        try {
+            val first = Application(root.resolve("first"))
+            val second = Application(root.resolve("second"))
+            val preferences = PreferenceManager.getDefaultSharedPreferences(first)
+            assertTrue(preferences.edit().putString("source", "first").commit())
+            val name = "${first.getPackageName()}_preferences"
+            assertEquals("first", first.getSharedPreferences(name, Context.MODE_PRIVATE).getString("source", null))
+            assertNull(PreferenceManager.getDefaultSharedPreferences(second).getString("source", null))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun readsAFileBackedDatabaseThroughTheAndroidCompatibilityLayer() {
+        val directory = Files.createTempDirectory("oxtv spider sqlite").toFile()
+        try {
+            val path = directory.resolve("spider.db").absolutePath
+            val writable = SQLiteDatabase.openOrCreateDatabase(path, null)
+            try {
+                writable.execSQL("CREATE TABLE titles (name TEXT)")
+                writable.execSQL("INSERT INTO titles VALUES ('fixture')")
+            } finally {
+                writable.close()
+            }
+            val database = SQLiteDatabase.openDatabase(path, null, SQLiteDatabase.OPEN_READONLY)
+            try {
+                val rows = database.rawQuery("SELECT name FROM titles WHERE name = ?", arrayOf("fixture"))
+                try {
+                    assertTrue(rows.moveToFirst())
+                    assertEquals("fixture", rows.getString(0))
+                } finally {
+                    rows.close()
+                }
+            } finally {
+                database.close()
+            }
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
     @Test
     fun catVodChildSessionKeepsItsOwnCookiesAndClosesWithItsOwner() {
         val site = SubscriptionParser.parse(

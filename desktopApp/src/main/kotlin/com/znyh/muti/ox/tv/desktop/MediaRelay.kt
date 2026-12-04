@@ -61,6 +61,13 @@ internal class MediaRelay(private val network: DesktopNetwork) : AutoCloseable {
     fun archiveProxyUrl(archive: String): String = "$base/proxy/archive/$secret".toHttpUrl().newBuilder()
         .addPathSegment(archive).build().toString()
 
+    fun catVodProxyUrl(siteKey: String, query: String): String {
+        val legacy = legacyProxyUrl(siteKey).toHttpUrl().newBuilder().encodedQuery(query).build()
+        if (legacy.queryParameter("siteKey").isNullOrBlank()) return legacy.toString()
+        return proxyEndpoint.toHttpUrl().newBuilder().encodedQuery(query)
+            .setQueryParameter("token", secret).build().toString()
+    }
+
     fun spiderConfigUrl(siteKey: String): String = "${legacyProxyUrl(siteKey)}?do=pan&action=config"
 
     private fun hasLegacyToken(url: HttpUrl): Boolean =
@@ -70,6 +77,7 @@ internal class MediaRelay(private val network: DesktopNetwork) : AutoCloseable {
         url.pathSegments.take(3) == listOf("proxy", "archive", secret)
 
     @Volatile var proxy: ((String, Map<String, String>) -> Array<Any>?)? = null
+    @Volatile var siteProxy: ((String, Map<String, String>) -> Array<Any>?)? = null
     @Volatile var archiveProxy: ((String, Map<String, String>) -> Array<Any>?)? = null
 
     init {
@@ -86,7 +94,12 @@ internal class MediaRelay(private val network: DesktopNetwork) : AutoCloseable {
         if (remote.port == server.address.port && remote.host == "127.0.0.1" &&
             (hasLegacyToken(remote) || hasArchiveToken(remote) ||
                 remote.encodedPath == "/proxy" && remote.queryParameter("token") == secret)
-        ) return request.url
+        ) {
+            if (request.headers.isEmpty()) return request.url
+            val url = remote.newBuilder().removeAllQueryParameters(ProxyHeadersToken).build()
+            val headerToken = tokenFor(Target(url, request.headers, site))
+            return url.newBuilder().addQueryParameter(ProxyHeadersToken, headerToken).build().toString()
+        }
         val manifest = Manifest.fromFormat(request.format) ?: Manifest.fromUrl(remote)
         return register(Target(remote, request.headers, site, manifest))
     }
@@ -227,11 +240,10 @@ internal class MediaRelay(private val network: DesktopNetwork) : AutoCloseable {
         val legacy = hasLegacyToken(request)
         val archive = hasArchiveToken(request)
         val scoped = legacy || archive
-        if (!scoped && (request.encodedPath != "/proxy" || request.queryParameter("token") != secret ||
-                request.queryParameter("do") != "jar")) {
+        if (!scoped && (request.encodedPath != "/proxy" || request.queryParameter("token") != secret)) {
             return exchange.sendResponseHeaders(404, -1)
         }
-        if (scoped && request.queryParameter("do") == "pan") {
+        if (request.queryParameter("do") == "pan") {
             val fetchSite = exchange.requestHeaders.getFirst("Sec-Fetch-Site")
             val origin = exchange.requestHeaders.getFirst("Origin")
             if (exchange.requestHeaders.getFirst("Host") != "127.0.0.1:${server.address.port}" ||
@@ -247,14 +259,29 @@ internal class MediaRelay(private val network: DesktopNetwork) : AutoCloseable {
         }
         val route = (if (scoped) request.pathSegments.getOrNull(3) else request.queryParameter("siteKey"))
             ?: return exchange.sendResponseHeaders(404, -1)
-        val parameters = request.queryParameterNames.minus(setOf("token", "siteKey"))
+        val parameters = request.queryParameterNames.minus(setOf("token", "siteKey", ProxyHeadersToken))
             .associateWith { request.queryParameter(it).orEmpty() }.toMutableMap()
         if (!archive) parameters["siteKey"] = route
-        for (name in listOf("Range", "If-Range", "User-Agent", "Referer", "Origin")) {
-            exchange.requestHeaders.getFirst(name)?.let { parameters[name.lowercase()] = it }
+        val playbackHeaders = request.queryParameter(ProxyHeadersToken)?.let(targets::get)?.takeIf {
+            it.url == request.newBuilder().removeAllQueryParameters(ProxyHeadersToken).build()
+        }?.headers.orEmpty()
+        for ((name, value) in playbackHeaders) {
+            val key = name.lowercase()
+            if (key !in ExcludedProxyHeaders) parameters[key] = value
         }
-        val response = (if (archive) archiveProxy?.invoke(route, parameters) else proxy?.invoke(route, parameters))
-            ?: return exchange.sendResponseHeaders(404, -1)
+        for (name in listOf("Range", "If-Range", "User-Agent", "Referer", "Origin")) {
+            val value = exchange.requestHeaders.getFirst(name) ?: continue
+            val key = name.lowercase()
+            if (key == "range" || key == "if-range" || playbackHeaders.keys.none { it.equals(name, true) }) {
+                parameters[key] = value
+            }
+        }
+        val handler = when {
+            archive -> archiveProxy
+            legacy -> proxy
+            else -> siteProxy ?: proxy
+        }
+        val response = handler?.invoke(route, parameters) ?: return exchange.sendResponseHeaders(404, -1)
         val status = response.getOrNull(0) as? Int ?: 502
         (response.getOrNull(1) as? String)?.let { exchange.responseHeaders.set("Content-Type", it) }
         val headers = response.getOrNull(3) as? Map<*, *>
@@ -284,6 +311,9 @@ internal class MediaRelay(private val network: DesktopNetwork) : AutoCloseable {
     }
 
     private companion object {
+        const val ProxyHeadersToken = "__oxtv_proxy_headers"
+        val ExcludedProxyHeaders = setOf("do", "sitekey", "token", ProxyHeadersToken, "host", "connection",
+            "content-length", "transfer-encoding", "range", "if-range")
         val HlsSignature = "#EXTM3U".encodeUtf8()
         val HlsUriAttribute = Regex("URI=\"([^\"]+)\"")
         val Utf8Bom = "\uFEFF".encodeUtf8()

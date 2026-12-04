@@ -15,6 +15,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -23,6 +25,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
@@ -35,6 +38,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -99,6 +103,7 @@ fun SearchScreen(
     fun navigate(destination: Page) {
         if (page != destination) model.closeSpiderConfig()
         model.closeDetail()
+        model.closeFolders()
         page = destination
     }
 
@@ -149,11 +154,18 @@ fun SearchScreen(
             Column(Modifier.fillMaxSize().padding(start = 26.dp, end = 26.dp, top = 22.dp, bottom = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 state.message?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium) }
-                if ((page == Page.Home || page == Page.Search) && state.detailBusy) {
+                val browsing = page == Page.Home || page == Page.Search
+                val folder = state.folders.lastOrNull()
+                if (browsing && state.detailBusy) {
                     LinearProgressIndicator(Modifier.fillMaxWidth())
                     TextButton(model::closeDetail) { Text("返回影片列表") }
-                } else if ((page == Page.Home || page == Page.Search) && state.selection != null) {
+                } else if (browsing && state.selection != null) {
                     TitleDetail(state, model)
+                } else if (browsing && folder != null) {
+                    key(folder.site.key, folder.title.id, state.folders.size) {
+                        FolderContent(folder, state.folderBusy, state.folderError, model::closeFolder,
+                            model::loadMoreFolder, model::openTitle)
+                    }
                 } else pageState.SaveableStateProvider(page.name) {
                     when (page) {
                         Page.Home -> HomePage(state, model, state.spiderConfig?.site ?: state.homeSite ?: firstBrowseSite,
@@ -165,7 +177,7 @@ fun SearchScreen(
                             Poster(url, modifier)
                         }
                         Page.Settings -> SubscriptionSettings(state, model, subscriptionDraft, { subscriptionDraft = it },
-                            pickSubscription, spiderConfigContent, mediaPopupVisible, imageCacheSettings)
+                            pickSubscription, imageCacheSettings)
                     }
                 }
             }
@@ -190,28 +202,57 @@ private fun HomePage(
         return
     }
     val config = state.spiderConfig
+    val site = state.homeSite
+    val home = state.home
+    val category = state.homeCategory
+    val categories = if (config == null) home?.categories.orEmpty() else emptyList()
     var choosingSite by remember { mutableStateOf(false) }
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-        Text(config?.site?.name ?: "推荐影片", Modifier.weight(1f).padding(end = 12.dp),
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(selected?.name ?: "推荐影片", if (categories.isEmpty()) Modifier.weight(1f) else Modifier.widthIn(max = 220.dp),
             style = MaterialTheme.typography.headlineMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (categories.isNotEmpty()) key(site?.key) {
+            LazyRow(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (home?.items?.isNotEmpty() == true) item(key = "recommendations") {
+                    FilterChip(selected = category == null, onClick = { model.selectHomeCategory(null) },
+                        label = { Text("推荐") })
+                }
+                items(categories, key = { "category:${it.id}" }) { entry ->
+                    FilterChip(selected = category?.id == entry.id, onClick = { model.selectHomeCategory(entry.id) },
+                        label = { Text(entry.name.ifBlank { entry.id }, maxLines = 1, overflow = TextOverflow.Ellipsis) })
+                }
+            }
+        }
         SitePicker(state.sites, selected, allSites = false, onExpandedChange = { choosingSite = it }) { it?.let(model::loadHome) }
     }
     if (config != null) {
         spiderConfigContent(config.url, choosingSite || mediaPopupVisible)
         return
     }
-    if (state.homeBusy || (state.homeSite == null && selected != null)) {
-        LoadingMessage("正在加载推荐影片…")
+    val catalog = if (category == null) home else category.catalog
+    if ((state.homeBusy && catalog?.items.isNullOrEmpty()) || (site == null && selected != null)) {
+        LoadingMessage(if (category == null) "正在加载推荐影片…" else "正在加载分类…")
         return
     }
-    val catalog = state.home
-    val site = state.homeSite
     if (catalog != null && site != null && catalog.items.isNotEmpty()) {
-        CatalogGrid(listOf(SiteSearchResult(site, catalog)), { _, title -> searchTitle(title) }, Modifier.fillMaxSize(), headings = false)
+        if (state.homeBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
+        state.homeError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        key(site.key, category?.id) {
+            CatalogGrid(listOf(SiteSearchResult(site, catalog)), { source, title ->
+                if (title.isFolder) model.openTitle(source, title) else searchTitle(title)
+            },
+                Modifier.fillMaxSize(), headings = false,
+                loadMore = (model::loadMoreHomeCategory).takeIf { category?.canLoadMore == true && !state.homeBusy })
+        }
     } else {
-        BrowseEmpty(OxGlyph.Film, if (state.homeError == null) "暂无推荐" else "推荐加载失败",
+        val title = when {
+            category == null && state.homeError == null -> "暂无推荐"
+            category == null -> "推荐加载失败"
+            state.homeError == null -> "分类暂无内容"
+            else -> "分类加载失败"
+        }
+        BrowseEmpty(OxGlyph.Film, title,
             state.homeError ?: "可以更换站点，或在搜索页查找影片。",
-            if (site != null) "重新加载" else null, { site?.let(model::loadHome) })
+            if (site != null) "重新加载" else null, model::reloadHome)
     }
 }
 
@@ -252,7 +293,7 @@ private fun SearchPage(
     if (state.searchBusy || state.importBusy && state.imported) LinearProgressIndicator(Modifier.fillMaxWidth())
     when {
         state.importBusy && !state.imported -> SubscriptionLoading()
-        state.results.isNotEmpty() -> CatalogGrid(state.results, model::detail, Modifier.fillMaxSize(),
+        state.results.isNotEmpty() -> CatalogGrid(state.results, model::openTitle, Modifier.fillMaxSize(),
             loadMore = (model::loadMore).takeIf { state.canLoadMore && !state.searchBusy })
         !state.imported && !state.importBusy -> BrowseEmpty(OxGlyph.Search, "添加订阅后搜索", "可同时搜索多个站点，也可指定单站。", "添加订阅", configure)
         state.searchBusy -> Unit
@@ -298,16 +339,12 @@ private fun SitePicker(
 @Composable
 private fun SubscriptionSettings(
     state: BrowserState, model: SearchViewModel, source: String, edit: (String) -> Unit, pick: () -> Unit,
-    spiderConfigContent: @Composable (String, Boolean) -> Unit, mediaPopupVisible: Boolean,
     imageCacheSettings: @Composable () -> Unit,
 ) {
-    val config = state.spiderConfig
     val busy = state.importBusy || state.savingSubscriptions
     var manageSubscriptions by remember { mutableStateOf(false) }
     var manageSites by remember { mutableStateOf(false) }
-    val scroll = rememberScrollState()
-    val modifier = if (config == null) Modifier.verticalScroll(scroll) else Modifier
-    Column(Modifier.fillMaxSize().then(modifier), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(16.dp)) {
         Text("设置", style = MaterialTheme.typography.headlineMedium)
         Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.surfaceContainerLow) {
             Column(Modifier.padding(22.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -326,13 +363,11 @@ private fun SubscriptionSettings(
                     FilledTonalButton(pick, enabled = !busy) { Text("选择订阅文件") }
                     TextButton(model::refresh, enabled = state.subscriptionLibrary.active != null && !busy) { Text("刷新") }
                     if (state.subscriptionLibrary.entries.isNotEmpty()) {
-                        TextButton({ manageSubscriptions = true }, enabled = config == null) { Text("管理订阅") }
+                        TextButton({ manageSubscriptions = true }) { Text("管理订阅") }
                     }
                     if (state.imported) {
-                        TextButton({ manageSites = true }, enabled = config == null && !busy) { Text("管理站点") }
+                        TextButton({ manageSites = true }, enabled = !busy) { Text("管理站点") }
                     }
-                    if (config != null) TextButton(model::closeSpiderConfig) { Text("收起蜘蛛配置") }
-                    else if (state.spiderConfigSiteKeys.isNotEmpty()) TextButton(model::openSpiderConfig) { Text("蜘蛛配置") }
                 }
                 if (state.importBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
                 state.subscriptionLibrary.active?.let {
@@ -344,11 +379,8 @@ private fun SubscriptionSettings(
                 }
             }
         }
-        if (config != null) spiderConfigContent(config.url, mediaPopupVisible)
-        else {
-            SearchSettingsCard(state.searchSettings, state.savingSearchSettings, model::updateSearchSettings)
-            imageCacheSettings()
-        }
+        SearchSettingsCard(state.searchSettings, state.savingSearchSettings, model::updateSearchSettings)
+        imageCacheSettings()
     }
     if (manageSubscriptions) {
         SubscriptionListDialog(state.subscriptionLibrary, state.imported, busy, { manageSubscriptions = false },

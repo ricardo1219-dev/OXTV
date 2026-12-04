@@ -95,6 +95,7 @@ dependencies {
     implementation(files("vendor/legacy-android/stubs.jar"))
     implementation(libs.gson)
     runtimeOnly(libs.json)
+    runtimeOnly(libs.sqliteJdbc)
     implementation(libs.jsoup)
     implementation(libs.quickjs)
     implementation(libs.unidbg.android)

@@ -50,7 +50,15 @@ internal class DesktopSpiderRuntime(
     override suspend fun call(site: Site, operation: SpiderCall): String = runInterruptible(Dispatchers.IO) {
         withSpider(site) { spider, _ ->
             when (operation) {
-                SpiderCall.Home -> spider.homeContent(true)
+                SpiderCall.Home -> DesktopNativeBridge.traceLegacyHome(site.api) { spider.homeContent(true) }.also { response ->
+                    if (response.isNullOrBlank()) {
+                        when (site.api) {
+                            "csp_NewCz" -> error("厂长蜘蛛未返回首页数据，请检查源站是否可访问")
+                            "csp_NanGua" -> error("南瓜蜘蛛未返回首页数据，请检查订阅中的南瓜接口是否可用")
+                            else -> Unit
+                        }
+                    }
+                }
                 SpiderCall.Recommendations -> spider.homeVideoContent()
                 is SpiderCall.Category -> spider.categoryContent(operation.id, operation.page.toString(),
                     true, HashMap(operation.filters))
@@ -68,8 +76,11 @@ internal class DesktopSpiderRuntime(
             val reply = withArchive(site) { archive -> archive.proxy(params) }
             if (reply != null || params["do"] == "pan" && site.isWexConfig()) return reply
         }
-        return withSpider(site) { spider, _ -> spider.proxy(params) }
+        return proxySite(site, params)
     }
+
+    fun proxySite(site: Site, params: Map<String, String>): Array<Any>? =
+        withSpider(site) { spider, _ -> spider.proxy(params) }
 
     fun proxyArchive(key: String, params: Map<String, String>): Array<Any>? = withRuntime {
         archiveRoutes[key]?.let { archive ->
@@ -196,7 +207,7 @@ internal class DesktopSpiderRuntime(
         val loader = try {
             val loadedFile = if (hasDex(original)) {
                 val suffix = if (native) "android-jvm" else "frames"
-                cache.resolve("$hash.$suffix.converted.jar").apply {
+                cache.resolve("$hash.$suffix.v$DEX_CONVERSION_VERSION.converted.jar").apply {
                     if (!isFile) {
                         if (bridge == null) convertDex(original, this)
                         else bridge.run { bridge.convert(original, this) }
