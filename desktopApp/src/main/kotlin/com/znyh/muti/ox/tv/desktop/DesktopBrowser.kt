@@ -41,11 +41,14 @@ import java.awt.Color
 import java.awt.EventQueue
 import java.io.File
 import java.nio.file.Files
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 internal class DesktopBrowser : AutoCloseable {
     private var app: CefApp? = null
     private var profile: File? = null
     private val initialized = CompletableDeferred<Unit>()
+    private val terminated = CountDownLatch(1)
 
     private val config by lazy { runCatching { loadConfig() } }
 
@@ -66,7 +69,10 @@ internal class DesktopBrowser : AutoCloseable {
         check(CefApp.startup(args)) { "应用内浏览器启动失败" }
         CefApp.addAppHandler(object : CefAppHandlerAdapter(args) {
             override fun stateHasChanged(state: CefApp.CefAppState) {
-                if (state == CefApp.CefAppState.TERMINATED) profile?.deleteRecursively()
+                if (state == CefApp.CefAppState.TERMINATED) {
+                    profile?.deleteRecursively()
+                    terminated.countDown()
+                }
             }
         })
         val server = if (packagedServer.isDirectory) packagedServer.resolve("Contents/MacOS/cef_server") else cef.serverExe
@@ -99,7 +105,13 @@ internal class DesktopBrowser : AutoCloseable {
 
     override fun close() {
         val browser = app
-        if (browser == null) profile?.deleteRecursively() else browser.dispose()
+        if (browser == null) {
+            profile?.deleteRecursively()
+            return
+        }
+        browser.dispose()
+        // ponytail: cap the wait for native CEF. Investigate its shutdown callback if this times out.
+        if (!terminated.await(3, TimeUnit.SECONDS)) profile?.deleteRecursively()
     }
 }
 

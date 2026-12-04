@@ -49,6 +49,7 @@ import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.security.MessageDigest
 import java.util.HexFormat
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.prefs.Preferences
 
 internal data class DesktopMedia(val url: String, val subtitles: List<Subtitle>)
@@ -427,6 +428,8 @@ internal class DesktopServices(
         retire.execute(current::close)
         retire.shutdown()
         playbackHistory.close()
+        // ponytail: bound the wait for third-party spider teardown. Isolate spiders that routinely stall.
+        retire.awaitTermination(3, TimeUnit.SECONDS)
     }
 
     private companion object {

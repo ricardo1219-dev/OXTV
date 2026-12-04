@@ -40,12 +40,14 @@ import org.openani.mediamp.mpv.MpvMediampPlayer
 import java.awt.FileDialog
 import java.awt.Frame
 import java.io.File
+import kotlin.system.exitProcess
 
 fun main(args: Array<String>) {
     val root = File(System.getProperty("user.home"), "Library/Application Support/OXTV")
     DesktopBrowser().use { browser ->
         DesktopServices(root, browser = browser).use { services -> desktopApplication(args, browser, services) }
     }
+    exitProcess(0)
 }
 
 private data class StartupState(val model: SearchViewModel, val subscription: ImportInput?)
