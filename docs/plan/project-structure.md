@@ -25,6 +25,8 @@ OXTV/
 │   │   │   │   ├── SubscriptionRepository.kt
 │   │   │   │   └── NodeConfigRuntime.kt      Node.js 订阅配置执行接口
 │   │   │   ├── site/            CMS、扩展 HTTP、分类、详情与浏览页面
+│   │   │   │   ├── HttpSiteClient.kt    组装 HTTP 站点参数、补齐封面及分流取址
+│   │   │   │   └── SiteResponse.kt      目录、剧集和播放响应模型
 │   │   │   ├── spider/
 │   │   │   │   ├── SpiderRuntime.kt         蜘蛛执行接口
 │   │   │   │   ├── SpiderRuntimeRouter.kt   按源选择 JAR／DEX、Python、QuickJS、Node.js
@@ -72,7 +74,7 @@ OXTV/
 │       │   │   ├── quickjs/     I02 Desktop QuickJS 执行适配
 │       │   │   └── nodejs/      I03 Desktop Node.js 蜘蛛与订阅配置适配
 │       │   └── window/          窗口、菜单、快捷键、文件选择
-│       ├── main/java/com/github/catvod/  Desktop 蜘蛛二进制兼容层
+│       ├── main/kotlin/com/github/catvod/  Desktop 蜘蛛二进制兼容层
 │       └── test/                JAR／DEX、请求头、取流和原生库测试
 ├── androidApp/
 │   ├── build.gradle.kts         手机、平板和 TV 的应用模块
@@ -104,13 +106,27 @@ OXTV/
 
 - **蜘蛛执行与交互。** Desktop 在应用 JVM 内加载 JAR，DEX 先转换。Android 用 ART 执行 DEX。共享层按 FongMi 的协议组织调用、解析结果和分发交互。A07 的网盘配置流程由蜘蛛包提供，客户端负责网页、弹窗与输入回调。
 - **扩展运行时。** `shared/runtime` 管理模块状态和生命周期。Python、QuickJS、Node.js 的解释器与原生库由各端接入。Node.js 的站点蜘蛛与订阅配置走各自的共享入口，共用同一平台 Node.js 模块。
-- **网络、Web 和存储。** 请求策略、网页规则、文件读写和数据迁移放在 `commonMain`。平台提供 HTTP 引擎、浏览器、应用目录和系统凭据存储。Desktop 的 Ktor 与 CatVod 请求共用 OkHttp 配置。
+- **网络、Web 和存储。** 请求策略、网页规则、文件读写和数据迁移放在 `commonMain`。平台提供 HTTP 引擎、浏览器、应用目录和系统凭据存储。共享层负责决定请求规则。Desktop 的订阅、CMS、扩展 HTTP、CatVod、解析服务和媒体中继使用同一套 OkHttp 请求适配。
+- **站点协议。** `SpiderSourceClient` 按协议分流。CMS 和扩展 HTTP 的请求参数、JSON 响应、封面补齐和播放地址处理位于 `commonMain`。Desktop 使用 `jvmMain` 的 JAXP 解码 CMS XML，Android 接入时提供平台 XML 解码和 HTTP 请求。
 - **播放。** Desktop 首选 MediaMP + libmpv，Android 首选 Media3 ExoPlayer，每端使用一个播放引擎。共享层负责播放状态、控制条、续播、连播和切源。Desktop 选型需在打包应用中验证带 Cookie 的 HLS、蜘蛛 `/chunk`、MKV 和字幕。
 - **Android 设备。** 一个 `androidApp` 模块承载手机、平板和 TV。共享层提供业务与页面状态，Android 接入触控、遥控器和媒体会话。Android Auto 复用共享媒体目录与播放控制。
 
+### Desktop JNI 兼容
+
+- `shared` 继续通过 `SpiderRuntime` 执行蜘蛛调用。Desktop 在现有 `DesktopSpiderRuntime` 中识别 Android ARM ELF，普通 JAR 和可转换的 DEX 直接在 JVM 加载。Android 继续使用 ART。
+- Desktop 在初始化前用 dex2jar 转换外层 DEX，并在收到运行时 DEX 时使用同一套进程内转换和构造器修复。兼容桥转发 JNI 调用，`unidbg 0.9.9` 与 dynarmic 运行 Android ELF。宿主保持 JVM 字节码校验，兼容桥的静态状态由每个包的类加载器承载。
+- Desktop 使用旧版可复用的 Android 桩，`Context`、`Application`、`ActivityThread`、Dalvik 类加载器和 CatVod 宿主接口由当前应用提供。CatVod 代理通过当前会话的带令牌路径分发。Wex 的 `GoProxy` 由包级 JNI 兼容层接入 Desktop 回环服务器，提供 `/health` 和普通 HTTP 取流中继。Wex 冷启动会限时等待域名配置写完，地址测速和选择继续由蜘蛛处理。
+- Wex 配置页由 Desktop 主窗口内的 JCEF 浏览器显示，通过 CatVod 回环代理访问。页面和回调由同一个蜘蛛包处理。关闭配置页可返回原浏览位置。Desktop 提供二维码 PNG 所需的 Android Bitmap 兼容，并将蜘蛛写入的 SharedPreferences 保存在各自 Context 的应用私有目录。
+- 首个验证目标为 Apple Silicon。桥接调用当前按包串行，普通蜘蛛继续走共享搜索调度。更多蜘蛛的包切换、取消和性能待单独验收。类加载隔离负责类身份及状态，原生故障隔离另行评估。
+- A05 验证包初始化、JNI 和运行时 DEX。B01 跟踪真实站点连接，A06/B03 验证取流、中继和播放。网盘配置交互按 A07 接入蜘蛛提供的页面和回调。
+
 ## 当前仓库结构
 
-代码基线为 `2ca44ad`。当前仓库包含 Compose Multiplatform 模板应用、Desktop／Android／iOS 入口及示例测试。下图列出计划文件、模块配置和源码入口，图标文件按目录展示。
+Desktop 使用共享 Compose 的首页、搜索、详情、播放记录和设置界面。共享 `SearchViewModel` 管理推荐、搜索、剧集和播放历史。Desktop 提供海报下载、解码和缓存，播放由 MediaMP 承载。Android、iOS 入口当前沿用模板。下图列出已实现流程涉及的计划文件、模块与源码入口。
+
+`DesktopServices` 按站点键提供蜘蛛配置页地址。共享 `SearchViewModel` 管理配置站点的选择，`SearchScreen` 让 `DesktopBrowser` 在首页站点菜单或设置页订阅区域下方显示配置。`ConfigBrowserSurface` 保留 CEF 离屏帧的透明度，并转发鼠标和键盘事件。`DesktopPosters` 复用当前订阅的网络设置，分订阅缓存封面，磁盘数据存放在应用数据目录的 `image-cache` 下。设置页通过 `DesktopServices` 读取缓存大小并清理。
+
+Desktop 入口先创建 Compose 窗口，然后在后台读取启动设置和播放记录。恢复订阅复用共享层的导入状态，首屏通过 `SubscriptionLoading` 显示等待提示。MediaMP 首次打开播放器时在后台初始化，`DesktopBrowser` 按需启动 JCEF。
 
 ```text
 OXTV/
@@ -128,20 +144,79 @@ OXTV/
 │       │   │   ├── App.kt
 │       │   │   ├── Greeting.kt
 │       │   │   ├── GreetingUtil.kt
-│       │   │   └── Platform.kt
+│       │   │   ├── Platform.kt
+│       │   │   ├── config/SubscriptionParser.kt
+│       │   │   ├── network/RequestRules.kt
+│       │   │   ├── playback/
+│       │   │   │   ├── PlaybackHistory.kt
+│       │   │   │   ├── PlaybackHistoryScreen.kt
+│       │   │   │   └── PlaybackLoading.kt
+│       │   │   ├── site/
+│       │   │   │   ├── HttpSiteClient.kt
+│       │   │   │   └── SiteResponse.kt
+│       │   │   ├── spider/SpiderSourceClient.kt
+│       │   │   ├── search/
+│       │   │   │   ├── SearchService.kt
+│       │   │   │   ├── SearchViewModel.kt
+│       │   │   │   ├── SearchScreen.kt
+│       │   │   │   └── CatalogViews.kt
+│       │   │   ├── ui/OxTheme.kt、OxIcon.kt
+│       │   │   └── web/PlaybackResolver.kt
 │       │   └── composeResources/drawable/compose-multiplatform.xml
 │       ├── androidMain/kotlin/Platform.android.kt
-│       ├── jvmMain/kotlin/Platform.jvm.kt
+│       ├── jvmMain/kotlin/
+│       │   ├── Platform.jvm.kt
+│       │   └── site/CmsXml.kt
 │       ├── iosMain/kotlin/
 │       │   ├── MainViewController.kt
 │       │   └── Platform.ios.kt
-│       ├── commonTest/kotlin/SharedCommonTest.kt
+│       ├── commonTest/kotlin/
+│       │   ├── PlaybackHistoryTest.kt
+│       │   ├── SharedCommonTest.kt
+│       │   ├── SearchServiceTest.kt
+│       │   └── SubscriptionTest.kt
 │       ├── androidHostTest/kotlin/SharedLogicAndroidHostTest.kt
 │       ├── jvmTest/kotlin/SharedLogicDesktopTest.kt
 │       └── iosTest/kotlin/SharedLogicIOSTest.kt
 ├── desktopApp/
 │   ├── build.gradle.kts
-│   └── src/main/kotlin/main.kt
+│   ├── vendor/legacy-android/   Android 桩、来源说明与许可
+│   └── src/
+│       ├── main/kotlin/
+│       │   ├── com/znyh/muti/ox/tv/
+│       │   │   ├── main.kt
+│       │   │   └── desktop/
+│       │   │       ├── DesktopServices.kt
+│       │   │       ├── DesktopPlaybackHistory.kt
+│       │   │       ├── DesktopPosters.kt
+│       │   │       ├── DesktopBrowser.kt
+│       │   │       ├── ConfigBrowserSurface.kt
+│       │   │       ├── DesktopSpiderRuntime.kt
+│       │   │       ├── DesktopNativeBridge.kt
+│       │   │       ├── DesktopGoProxy.kt
+│       │   │       ├── DexConstructors.kt
+│       │   │       ├── DesktopNetwork.kt
+│       │   │       ├── MediaRelay.kt
+│       │   │       └── DesktopPlayer.kt
+│       │   ├── android/
+│       │   │   ├── app/ActivityThread.kt、Application.kt
+│       │   │   ├── content/Context.kt
+│       │   │   └── graphics/Bitmap.kt、graphics/drawable/、view/、widget/  Android 类型兼容
+│       │   ├── dalvik/system/DexClassLoader.kt
+│       │   └── com/github/catvod/
+│       │       ├── Proxy.kt
+│       │       ├── Runtime.kt
+│       │       ├── crawler/Spider.kt
+│       │       ├── net/Net.kt
+│       │       └── utils/Local.kt
+│       ├── main/java/
+│       │   ├── android/content/SharedPreferences.java
+│       │   └── com/github/unidbg/linux/android/dvm/jni/GuestFileAccess.java
+│       ├── main/resources/compat/native-bridge.jar
+│       └── test/kotlin/
+│           ├── DesktopServicesTest.kt
+│           ├── SpiderRuntimeTest.kt
+│           └── MediaRelayTest.kt
 ├── androidApp/
 │   ├── build.gradle.kts
 │   ├── proguard-rules.pro
@@ -172,4 +247,4 @@ OXTV/
 └── settings.gradle.kts
 ```
 
-Gradle 工程包含 `:shared`、`:desktopApp` 和 `:androidApp`，iOS 应用由 Xcode 工程启动。Compose Multiplatform 版本为 `1.13.0`。本地 `.codex/config.toml` 通过 `:desktopApp:hotMcpServer` 接入热重载 MCP，由仓库忽略规则排除。详见[工程设置](../../settings.gradle.kts)、[版本目录](../../gradle/libs.versions.toml)和[启动说明](../../README.md)。
+Gradle 工程包含 `:shared`、`:desktopApp` 和 `:androidApp`，iOS 应用由 Xcode 工程启动。Desktop 使用 MediaMP `0.5.3` 和 libmpv。Compose Multiplatform 固定在 `1.12.2`，该版本的 Skiko 保留 MediaMP 使用的渲染接口。本地 `.codex/config.toml` 通过 `:desktopApp:hotMcpServer` 接入热重载 MCP，由仓库忽略规则排除。详见[工程设置](../../settings.gradle.kts)、[版本目录](../../gradle/libs.versions.toml)和[启动说明](../../README.md)。

@@ -7,10 +7,17 @@ android-targetSdk = "37"
 androidx-activity = "1.13.0"
 androidx-lifecycle = "2.11.0"
 androidx-testRunner = "1.7.0"
-composeMultiplatform = "1.13.0"
+# MediaMP 0.5.3 uses the Skiko redrawer API from Compose 1.12.
+composeMultiplatform = "1.12.2"
 kotlin = "2.4.21"
 kotlinx-coroutines = "1.11.0"
-material3 = "1.13.0"
+kotlinx-serialization = "1.13.0"
+ktor = "3.6.2"
+material3 = "1.12.0-alpha03"
+mediamp = "0.5.3"
+okhttp = "5.5.1"
+unidbg = "0.9.9"
+asm = "9.11.1"
 
 [libraries]
 androidx-lifecycle-viewmodelCompose = { module = "org.jetbrains.androidx.lifecycle:lifecycle-viewmodel-compose", version.ref = "androidx-lifecycle" }
@@ -25,6 +32,23 @@ androidx-testRunner = { module = "androidx.test:runner", version.ref = "androidx
 androidx-activity-compose = { module = "androidx.activity:activity-compose", version.ref = "androidx-activity" }
 compose-uiTooling = { module = "org.jetbrains.compose.ui:ui-tooling", version.ref = "composeMultiplatform" }
 kotlin-test = { module = "org.jetbrains.kotlin:kotlin-test", version.ref = "kotlin" }
+kotlinx-serialization-json = { module = "org.jetbrains.kotlinx:kotlinx-serialization-json", version.ref = "kotlinx-serialization" }
+kotlinx-coroutines-core = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-core", version.ref = "kotlinx-coroutines" }
+ktor-http = { module = "io.ktor:ktor-http", version.ref = "ktor" }
+okhttp = { module = "com.squareup.okhttp3:okhttp", version.ref = "okhttp" }
+okhttp-dnsoverhttps = { module = "com.squareup.okhttp3:okhttp-dnsoverhttps", version.ref = "okhttp" }
+dexTranslator = { module = "de.femtopedia.dex2jar:dex-translator", version = "2.4.39" }
+dexSmali = { module = "de.femtopedia.dex2jar:d2j-smali", version = "2.4.39" }
+asm = { module = "org.ow2.asm:asm", version.ref = "asm" }
+asm-analysis = { module = "org.ow2.asm:asm-analysis", version.ref = "asm" }
+gson = { module = "com.google.code.gson:gson", version = "2.15.0" }
+json = { module = "org.json:json", version = "20260814" }
+jsoup = { module = "org.jsoup:jsoup", version = "1.24.1" }
+unidbg-android = { module = "com.github.zhkl0228:unidbg-android", version.ref = "unidbg" }
+unidbg-dynarmic = { module = "com.github.zhkl0228:unidbg-dynarmic", version.ref = "unidbg" }
+unidbg-unicorn2 = { module = "com.github.zhkl0228:unidbg-unicorn2", version.ref = "unidbg" }
+mediamp-mpv = { module = "org.openani.mediamp:mediamp-mpv", version.ref = "mediamp" }
+mediamp-mpvRuntimeMacosArm64 = { module = "org.openani.mediamp:mediamp-mpv-runtime-macos-arm64", version.ref = "mediamp" }
 kotlinx-coroutinesSwing = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-swing", version.ref = "kotlinx-coroutines" }
 
 [plugins]
